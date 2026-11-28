@@ -2,7 +2,7 @@
 // refused, and an in-place restore needs the database name typed. The core enforces all three as
 // well; this proves the dialog does not let a user click through them.
 
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, expect, test } from "vitest";
@@ -143,4 +143,61 @@ test("restoring a History backup from Production defaults to an available Local 
   const picker = (await screen.findByLabelText(/target connection/i)) as HTMLSelectElement;
   expect(picker.value).toBe("c-local");
   expect(await screen.findByRole("button", { name: /^restore$/i })).toBeEnabled();
+});
+
+test("switching mode clears the typed confirmation and restores the backup default", async () => {
+  backend();
+  open("local", "app");
+  render(<RestoreDialog />);
+  await userEvent.click(await screen.findByRole("button", { name: /choose/i }));
+
+  await userEvent.click(await screen.findByRole("radio", { name: /replace database/i }));
+  await userEvent.type(screen.getByLabelText(/type the database name/i), "app");
+  await userEvent.click(screen.getByRole("checkbox", { name: /back up first/i }));
+  expect(screen.getByRole("button", { name: /^restore$/i })).toBeEnabled();
+
+  await userEvent.click(screen.getByRole("radio", { name: /restore on top/i }));
+  expect(screen.getByLabelText(/type the database name/i)).toHaveValue("");
+  expect(screen.getByRole("checkbox", { name: /back up first/i })).toBeChecked();
+  expect(screen.getByRole("button", { name: /^restore$/i })).toBeDisabled();
+});
+
+test("the safety backup gets an id and can be stopped before the restore starts", async () => {
+  const calls: { cmd: string; args: Record<string, unknown> }[] = [];
+  // wrap: restore_start hangs until released; everything else behaves as in backend()
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const inner = calls;
+  mockIPC((cmd, args) => {
+    const a = args as Record<string, unknown>;
+    inner.push({ cmd, args: a });
+    switch (cmd) {
+      case "restore_targets":
+        return { databases: ["app", "postgres"], can_create_database: true };
+      case "pick_restore_archive":
+        return "/tmp/src.dump";
+      case "restore_inspect":
+        return { archive: { path: "/tmp/src.dump", reusable: true }, tool: "pg_restore", blockers: [] };
+      case "restore_start":
+        return gate.then(() => ({ id: "r1", status: "succeeded", steps: [], warnings: [], error: null }));
+      default:
+        return null;
+    }
+  });
+  open("local", "app");
+  render(<RestoreDialog />);
+  await userEvent.click(await screen.findByRole("button", { name: /choose/i }));
+  await userEvent.click(await screen.findByRole("radio", { name: /restore on top/i }));
+  await userEvent.type(screen.getByLabelText(/type the database name/i), "app");
+  await userEvent.click(screen.getByRole("button", { name: /^restore$/i }));
+
+  const stop = await screen.findByRole("button", { name: "Stop the backup" });
+  const start = inner.find((c) => c.cmd === "restore_start")!;
+  const req = start.args.request as { backup_first: boolean; backup_id: string };
+  expect(req.backup_first).toBe(true);
+  expect(req.backup_id).toMatch(/^prerestore:/);
+  await userEvent.click(stop);
+  expect(inner.find((c) => c.cmd === "backup_cancel")?.args).toEqual({ backupId: req.backup_id });
+  release();
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Stop the backup" })).not.toBeInTheDocument());
 });

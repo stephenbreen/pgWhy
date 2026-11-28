@@ -333,7 +333,11 @@ export function ResultGrid({ columns, store, rowCount, label, sort, onSort, onEd
       return;
     }
     if (withHeaders) text = toTsv([], columns.slice(c0, c1 + 1).map((c) => c.name)) + "\n" + text;
-    await navigator.clipboard?.writeText(text);
+    try {
+      await navigator.clipboard?.writeText(text);
+    } catch (e) {
+      setCopyError(toAppError(e).message);
+    }
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -367,7 +371,12 @@ export function ResultGrid({ columns, store, rowCount, label, sort, onSort, onEd
     }
   };
 
+  // detaches the window listeners of a drag in progress (also when the grid unmounts mid-drag)
+  const stopResize = useRef<(() => void) | null>(null);
+  useEffect(() => () => stopResize.current?.(), []);
+
   const startResize = (col: number, e: React.MouseEvent) => {
+    stopResize.current?.();
     e.preventDefault();
     e.stopPropagation();
     const x0 = e.clientX;
@@ -376,14 +385,19 @@ export function ResultGrid({ columns, store, rowCount, label, sort, onSort, onEd
       if (ev.clientX !== x0) suppressHeaderClick.current = true;
       setWidths((w) => w.map((x, i) => (i === col ? Math.max(MIN_COL_W, w0 + ev.clientX - x0) : x)));
     };
-    const onUp = () => {
+    const detach = () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      stopResize.current = null;
+    };
+    const onUp = () => {
+      detach();
       // the click (if any) is dispatched right after this mouseup
       setTimeout(() => (suppressHeaderClick.current = false), 0);
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    stopResize.current = detach;
   };
 
   /** Widen (or narrow) a column to its header and the values loaded around the viewport. */

@@ -138,6 +138,9 @@ impl ConnShared {
 /// text if any.
 pub(crate) type LostCallback = Box<dyn FnOnce(ConnHandle, Option<String>) + Send + 'static>;
 
+/// Called once when a connection is dropped by its owner, with its handle.
+pub(crate) type DropHook = Box<dyn FnOnce(ConnHandle) + Send + 'static>;
+
 /// A live connection. Dropping it closes the socket.
 pub struct PgConn {
     pub client: Client,
@@ -148,6 +151,8 @@ pub struct PgConn {
     cancel_tls: tokio_postgres_rustls::MakeRustlsConnect,
     notices: Mutex<Option<mpsc::UnboundedReceiver<Notice>>>,
     pub(crate) shared: Arc<ConnShared>,
+    /// Run once when the owner drops the connection (the manager's registry cleanup).
+    drop_hook: Mutex<Option<DropHook>>,
     _lease: Option<TunnelLease>,
 }
 
@@ -190,6 +195,11 @@ impl PgConn {
     /// Take the notice stream (one consumer: the executor or the editor tab).
     pub fn take_notices(&self) -> Option<mpsc::UnboundedReceiver<Notice>> {
         self.notices.lock().unwrap().take()
+    }
+
+    /// Register what to do when the owner drops this connection (replaces any earlier hook).
+    pub(crate) fn set_drop_hook(&self, hook: DropHook) {
+        *self.drop_hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(hook);
     }
 
     pub fn touch(&self) {
@@ -304,6 +314,7 @@ impl PgConn {
             cancel_tls: setup.connector,
             notices: Mutex::new(nrx),
             shared,
+            drop_hook: Mutex::new(None),
             _lease: lease,
         })
     }
@@ -320,5 +331,13 @@ impl PgConn {
 impl Drop for PgConn {
     fn drop(&mut self) {
         self.shared.close();
+        let hook = self
+            .drop_hook
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook(self.info.handle);
+        }
     }
 }

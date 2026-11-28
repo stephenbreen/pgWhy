@@ -23,12 +23,12 @@ use crate::history::{
 use crate::ops::StepProgress;
 use crate::ops::{OpCtx, OpEvent, RunCancel};
 use crate::staging::LocaleSpec;
+use crate::swap::SwapWindow;
 use pgwhy_core::config::ConnectionEntry;
 use pgwhy_core::{AppError, AppResult, ErrorClass, ErrorKind};
 use pgwhy_pgtools::{ArchiveInspection, DiscoveredTool, RestoreOptions, ToolPassword};
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -175,7 +175,8 @@ impl Engine {
         self.save_operation(&rec)?;
 
         let cancel = RunCancel::new();
-        self.register_operation_cancel(&rec.id, cancel.clone());
+        let op = self.begin_operation(&rec.id, cancel.clone());
+        let window = op.window().clone();
         if let Some(sink) = req.on_event.as_ref() {
             sink(RestoreEvent::Started {
                 id: rec.id.0.clone(),
@@ -183,8 +184,7 @@ impl Engine {
                 mode: req.mode,
             });
         }
-        let result = self.restore_steps(&req, &mut rec, &cancel).await;
-        self.unregister_operation_cancel(&rec.id);
+        let result = self.restore_steps(&req, &mut rec, &cancel, &window).await;
 
         match result {
             Ok(()) => {
@@ -206,7 +206,10 @@ impl Engine {
                         s.fail(e.clone());
                     }
                 }
-                rec.status = if e.kind == ErrorKind::Cancelled {
+                rec.status = if e.kind == ErrorKind::Cancelled && self.is_shutting_down() {
+                    // stopped by the app quitting, not by the user
+                    RunStatus::Interrupted
+                } else if e.kind == ErrorKind::Cancelled {
                     RunStatus::Cancelled
                 } else {
                     RunStatus::FailedAtStep
@@ -225,6 +228,7 @@ impl Engine {
         req: &RestoreRequest,
         rec: &mut OperationRecord,
         cancel: &RunCancel,
+        window: &SwapWindow,
     ) -> AppResult<()> {
         let ops = self.refresh_ops();
         let emit = sink(req);
@@ -350,7 +354,7 @@ impl Engine {
             "restore",
             StepStatus::Running,
         )?;
-        let log = self.history().log_dir(&rec.id).join("restore.log");
+        let log = self.history().log_dir(&rec.id)?.join("restore.log");
         if let Some(dir) = log.parent() {
             std::fs::create_dir_all(dir).map_err(|e| {
                 AppError::new(
@@ -378,7 +382,9 @@ impl Engine {
         // From here on a failure must leave a clean state: a new or staging database is dropped,
         // an in-place restore says plainly that what was applied stays.
         let tail = self
-            .finish_restore(req, rec, &*ops, &*maint, &opctx, cancel, &staging, outcome)
+            .finish_restore(
+                req, rec, &*ops, &*maint, &opctx, cancel, window, &staging, outcome,
+            )
             .await;
         if let Err(e) = tail {
             match req.mode {
@@ -427,6 +433,7 @@ impl Engine {
         maint: &dyn crate::ops::MaintenanceOps,
         opctx: &OpCtx,
         cancel: &RunCancel,
+        window: &SwapWindow,
         staging: &str,
         restore_outcome: AppResult<crate::ops::ToolStepDone>,
     ) -> AppResult<()> {
@@ -467,7 +474,7 @@ impl Engine {
         )?;
 
         if req.mode == RestoreMode::Replace {
-            self.swap_replace(req, rec, ops, maint, cancel, staging)
+            self.swap_replace(req, rec, ops, maint, cancel, window, staging)
                 .await?;
         }
         Ok(())
@@ -476,6 +483,7 @@ impl Engine {
     /// Swap the verified staging database over the target. The shared step persists the swap
     /// state into this operation's record at every boundary, so an interruption can always be
     /// finished or rolled back.
+    #[allow(clippy::too_many_arguments)]
     async fn swap_replace(
         &self,
         req: &RestoreRequest,
@@ -483,6 +491,7 @@ impl Engine {
         ops: &dyn crate::ops::RefreshOps,
         maint: &dyn crate::ops::MaintenanceOps,
         cancel: &RunCancel,
+        window: &SwapWindow,
         staging: &str,
     ) -> AppResult<()> {
         use crate::swap::{swap_into_place, SwapJob, SwapProgress};
@@ -526,7 +535,6 @@ impl Engine {
             }
             self.save_operation(rec)
         };
-        let in_window = AtomicBool::new(false);
         let job = SwapJob {
             ops,
             maint,
@@ -539,12 +547,12 @@ impl Engine {
             owner: &id.0,
             timeout: self.config().session_drain_timeout,
             cancel: Some(cancel),
-            in_window: &in_window,
+            in_window: window,
             progress: progress.clone(),
             persist: &mut persist,
         };
         let outcome = swap_into_place(job).await;
-        in_window.store(false, std::sync::atomic::Ordering::SeqCst);
+        window.leave();
 
         let swapped_in = match outcome {
             Ok(out) => {
@@ -718,6 +726,32 @@ impl Engine {
             .quiesce(&conn_id, vec![target.clone(), staging.clone(), old.clone()])
             .await?;
 
+        // The action must be one the record offers against the live database list now (a record
+        // can lag the server by one rename), and enabled.
+        let inv = match &rec.detail {
+            OperationDetail::Restore(r) => {
+                crate::engine::scan_operation_inventory(&*ops, &rec, r, Some(&*maint)).await
+            }
+            _ => unreachable!("checked above"),
+        };
+        let offer = crate::retry::derive_operation_actions(&rec, Some(&inv))
+            .into_iter()
+            .find(|a| a.kind == action)
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorKind::Refused,
+                    "that action is not available for this restore in its current state",
+                )
+            })?;
+        if !offer.enabled {
+            return Err(AppError::new(
+                ErrorKind::Refused,
+                offer
+                    .disabled_reason
+                    .unwrap_or_else(|| "that action is not available right now".into()),
+            ));
+        }
+
         match action {
             ActionKind::CompleteSwap => {
                 if renames != 1 || staging.is_empty() {
@@ -725,6 +759,12 @@ impl Engine {
                         ErrorKind::Refused,
                         "this restore is not waiting between swap renames",
                     ));
+                }
+                // Never rename a database that is not this operation's own staging copy.
+                if let Some(e) =
+                    crate::swap::staging_problem(&maint.databases().await?, &staging, &rec.id)
+                {
+                    return Err(e);
                 }
                 crate::swap::drain(&*maint, std::slice::from_ref(&staging), timeout, None).await?;
                 crate::swap::rename_with_drain(&*maint, &staging, &target, timeout).await?;

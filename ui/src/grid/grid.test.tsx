@@ -197,6 +197,31 @@ describe("result grid", () => {
     expect(parseFloat(screen.getByRole("columnheader", { name: /^name/ }).style.width)).toBe(w0 + 75);
   });
 
+  it("detaches the column-resize listeners when unmounted mid-drag", async () => {
+    const { store } = fakeSource(rows, 3);
+    const remove = vi.spyOn(window, "removeEventListener");
+    const { unmount } = render(<ResultGrid columns={cols} store={store} rowCount={rows.length} />);
+    await screen.findByText("name 1");
+    const grip = screen.getByRole("columnheader", { name: /^name/ }).querySelector(".col-resizer")!;
+    fireEvent.mouseDown(grip, { clientX: 100 });
+    remove.mockClear();
+    unmount();
+    const removed = remove.mock.calls.map((c) => c[0]);
+    expect(removed).toContain("mousemove");
+    remove.mockRestore();
+  });
+
+  it("reports a rejected clipboard write instead of leaving it unhandled", async () => {
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) } });
+    const { store } = fakeSource(rows, 3);
+    render(<ResultGrid columns={cols} store={store} rowCount={rows.length} />);
+    const grid = screen.getByRole("grid");
+    await within(grid).findByText("name 1");
+    fireEvent.mouseDown(within(grid.querySelector(".grid-row") as HTMLElement).getAllByRole("gridcell")[0]);
+    fireEvent.keyDown(grid.querySelector(".grid-scroll")!, { key: "c", ctrlKey: true });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/denied/);
+  });
+
   it("tsv quoting", () => {
     expect(toTsv([["a\tb", 'say "hi"', null]])).toBe('"a\tb"\t"say ""hi"""\t');
   });
