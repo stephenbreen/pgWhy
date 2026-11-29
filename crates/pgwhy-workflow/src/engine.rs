@@ -20,6 +20,7 @@ use crate::preflight::{self, PreflightReport};
 use crate::real::{RealDeps, RealOps};
 use crate::retry;
 use crate::staging::{self, now_rfc3339, Marker, MarkerRole};
+use crate::swap::SwapWindow;
 use pgwhy_core::config::{ConnectionId, ServerKey};
 use pgwhy_core::{AppError, AppResult, ErrorClass, ErrorKind};
 use pgwhy_pgtools::FailureCause;
@@ -152,9 +153,55 @@ impl std::fmt::Debug for StartRequest {
 
 struct ActiveRun {
     cancel: RunCancel,
-    in_window: Arc<AtomicBool>,
+    in_window: SwapWindow,
     done: watch::Receiver<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// A one-off operation in flight (restore, create, rename, drop), as shutdown sees it.
+struct ActiveOp {
+    cancel: RunCancel,
+    window: SwapWindow,
+    done: watch::Receiver<bool>,
+}
+
+/// Registration of a running one-off operation. Dropping it removes the operation from the
+/// registry and tells shutdown it has finished, so hold it until the final record is saved.
+pub(crate) struct OpGuard {
+    ops: Arc<Mutex<HashMap<RunId, ActiveOp>>>,
+    id: RunId,
+    window: SwapWindow,
+    cancel: RunCancel,
+    done: watch::Sender<bool>,
+}
+
+impl OpGuard {
+    /// The operation's swap window, shared with [`Engine::cancel_operation`] and shutdown.
+    pub(crate) fn window(&self) -> &SwapWindow {
+        &self.window
+    }
+
+    pub(crate) fn cancel(&self) -> &RunCancel {
+        &self.cancel
+    }
+
+    /// Stop before a step that has not started if cancelled (the user, or the app quitting).
+    pub(crate) fn check(&self) -> AppResult<()> {
+        if self.cancel.is_cancelled() {
+            return Err(AppError::new(
+                ErrorKind::Cancelled,
+                "the operation was cancelled",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        lock(&self.ops).remove(&self.id);
+        let _ = self.done.send(true);
+    }
 }
 
 struct Ticket {
@@ -174,8 +221,8 @@ pub(crate) struct Inner {
     // settings change never hands out a second, empty lock table or loses a run's cancel handle.
     tickets: Arc<Mutex<HashMap<String, Ticket>>>,
     active: Arc<Mutex<HashMap<RunId, ActiveRun>>>,
-    /// Cancellation handles for one-off operations (restore, …), keyed by their record id.
-    operation_cancels: Arc<Mutex<HashMap<RunId, RunCancel>>>,
+    /// One-off operations in flight (restore, create, rename, drop), keyed by their record id.
+    operation_cancels: Arc<Mutex<HashMap<RunId, ActiveOp>>>,
     shutting_down: Arc<AtomicBool>,
 }
 
@@ -183,6 +230,13 @@ pub(crate) struct Inner {
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<Inner>,
+}
+
+fn refused_in_window() -> AppError {
+    AppError::new(
+        ErrorKind::Refused,
+        "the swap is between its two renames; stopping now would leave no database under the target name — it finishes in a moment",
+    )
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -396,6 +450,32 @@ impl Engine {
                 return rep;
             }
         };
+        // A kept backup or staging database is only as fresh as its run: a newer successful
+        // refresh of this workflow would be overwritten with older data. Re-dumping is safe.
+        if offer.reuses_backup || offer.reuses_work_db {
+            let all = self
+                .inner
+                .history
+                .list(Some(&workflow.id))
+                .unwrap_or_default();
+            if let Some(newer) = retry::superseded_by(&rec, &all) {
+                let e = retry::superseded_refusal(&rec, newer);
+                let mut rep = PreflightReport::refused_early(&workflow, e);
+                rep.checks.insert(
+                    0,
+                    preflight::PreflightCheck::fail(
+                        "retry",
+                        "Retry prerequisites",
+                        rep.refused
+                            .as_ref()
+                            .map(|e| e.message.clone())
+                            .unwrap_or_default(),
+                        None,
+                    ),
+                );
+                return rep;
+            }
+        }
         let ctx = preflight::RetryContext {
             record: rec,
             offer,
@@ -609,9 +689,12 @@ impl Engine {
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             return Err(AppError::new(ErrorKind::Refused, "pgWhy is quitting"));
         }
+        // The ids become file names (record, log folder, backup folder).
+        plan.run_id.validate()?;
+        plan.workflow.id.validate()?;
         let run_id = plan.run_id.clone();
         let cancel = RunCancel::new();
-        let in_window = Arc::new(AtomicBool::new(false));
+        let in_window = SwapWindow::default();
         let (done_tx, done_rx) = watch::channel(false);
         let mut runner = Runner::new(
             self.inner.clone(),
@@ -662,13 +745,11 @@ impl Engine {
         let run = active
             .get(run_id)
             .ok_or_else(|| AppError::new(ErrorKind::Refused, "that run is not running"))?;
-        if run.in_window.load(Ordering::SeqCst) {
-            return Err(AppError::new(
-                ErrorKind::Refused,
-                "the swap is between its two renames; stopping now would leave no database under the target name — it finishes in a moment",
-            ));
+        // Settled together with the swap's entry into the window: either the swap sees this
+        // cancel, or it is refused here — never acknowledged and then ignored.
+        if !run.in_window.cancel(&run.cancel) {
+            return Err(refused_in_window());
         }
-        run.cancel.cancel();
         Ok(())
     }
 
@@ -687,23 +768,28 @@ impl Engine {
     pub async fn shutdown(&self, grace: Duration) {
         self.inner.shutting_down.store(true, Ordering::SeqCst);
         lock(&self.inner.tickets).clear();
-        for cancel in lock(&self.inner.operation_cancels).values() {
-            cancel.cancel();
-        }
+        // One-off operations too: an operation inside its rename window is left to finish within
+        // the grace period; the rest are cancelled. Create/rename/drop have nothing to cancel
+        // but are waited for the same way.
+        let ops: Vec<(RunId, watch::Receiver<bool>)> = lock(&self.inner.operation_cancels)
+            .iter()
+            .map(|(id, op)| {
+                let _ = op.window.cancel(&op.cancel);
+                (id.clone(), op.done.clone())
+            })
+            .collect();
         let runs: Vec<(RunId, watch::Receiver<bool>)> = {
             let active = lock(&self.inner.active);
             active
                 .iter()
                 .map(|(id, r)| {
-                    if !r.in_window.load(Ordering::SeqCst) {
-                        r.cancel.cancel();
-                    }
+                    let _ = r.in_window.cancel(&r.cancel);
                     (id.clone(), r.done.clone())
                 })
                 .collect()
         };
         let deadline = tokio::time::Instant::now() + grace;
-        for (_, mut rx) in runs.clone() {
+        for (_, mut rx) in runs.iter().cloned().chain(ops.iter().cloned()) {
             let _ = tokio::time::timeout_at(deadline, rx.wait_for(|d| *d)).await;
         }
         for (id, _) in runs {
@@ -721,6 +807,25 @@ impl Engine {
                 }
             }
         }
+        // An operation still running after the grace period runs inside its caller's task, which
+        // cannot be stopped from here: record it Interrupted as persisted (its swap state keeps
+        // what recovery needs).
+        for (id, _) in ops {
+            if !lock(&self.inner.operation_cancels).contains_key(&id) {
+                continue;
+            }
+            if let Ok(mut rec) = self.inner.history.load_operation(&id) {
+                if !rec.status.is_terminal() {
+                    rec.mark_interrupted("pgWhy quit while the operation was in progress");
+                    let _ = self.inner.history.save_operation(&rec);
+                }
+            }
+        }
+    }
+
+    /// Whether [`Engine::shutdown`] has begun.
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.inner.shutting_down.load(Ordering::SeqCst)
     }
 
     /// Startup hook: records still `running` (a crash or kill) become `Interrupted`. Their
@@ -776,28 +881,40 @@ impl Engine {
         self.inner.ops.clone()
     }
 
-    /// Register an operation's cancel handle so the UI can cancel it by record id.
-    pub(crate) fn register_operation_cancel(&self, id: &RunId, cancel: crate::ops::RunCancel) {
-        lock(&self.inner.operation_cancels).insert(id.clone(), cancel);
+    /// Register a running one-off operation so the UI can cancel it by record id and shutdown
+    /// can wait for it. Hold the guard until the operation's final record is saved.
+    pub(crate) fn begin_operation(&self, id: &RunId, cancel: crate::ops::RunCancel) -> OpGuard {
+        let window = SwapWindow::default();
+        let (done_tx, done_rx) = watch::channel(false);
+        lock(&self.inner.operation_cancels).insert(
+            id.clone(),
+            ActiveOp {
+                cancel: cancel.clone(),
+                window: window.clone(),
+                done: done_rx,
+            },
+        );
+        OpGuard {
+            ops: self.inner.operation_cancels.clone(),
+            id: id.clone(),
+            window,
+            cancel,
+            done: done_tx,
+        }
     }
 
-    pub(crate) fn unregister_operation_cancel(&self, id: &RunId) {
-        lock(&self.inner.operation_cancels).remove(id);
-    }
-
-    /// Whether a one-off operation that can be cancelled (a restore) is running.
+    /// Whether a one-off operation (a restore, create, rename or drop) is running.
     pub fn has_active_operations(&self) -> bool {
         !lock(&self.inner.operation_cancels).is_empty()
     }
 
-    /// Cancel a running one-off operation. Returns whether one was running under `id`.
-    pub fn cancel_operation(&self, id: &RunId) -> bool {
+    /// Cancel a running one-off operation. `Ok(false)` when none is running under `id`;
+    /// `Err(Refused)` while its swap is between the two renames (it finishes in a moment).
+    pub fn cancel_operation(&self, id: &RunId) -> AppResult<bool> {
         match lock(&self.inner.operation_cancels).get(id) {
-            Some(c) => {
-                c.cancel();
-                true
-            }
-            None => false,
+            Some(op) if op.window.cancel(&op.cancel) => Ok(true),
+            Some(_) => Err(refused_in_window()),
+            None => Ok(false),
         }
     }
 
@@ -814,7 +931,11 @@ impl Engine {
     /// Persist an operation record (callers rewrite it at every step boundary, exactly like a run
     /// record, so a crash leaves the last truth on disk).
     pub fn save_operation(&self, rec: &OperationRecord) -> AppResult<()> {
-        self.inner.history.save_operation(rec)
+        self.inner.history.save_operation(rec)?;
+        if rec.status.is_terminal() {
+            prune_history(&self.inner.history);
+        }
+        Ok(())
     }
 
     /// Every operation record on disk, newest first.
@@ -955,6 +1076,25 @@ impl Engine {
         result.map(|_| rec)
     }
 
+    /// The actions a standalone Replace-restore record offers right now, judged against the live
+    /// database list (fresh scan; nothing is persisted): complete or roll back an interrupted
+    /// swap, drop what a finished or abandoned one left behind. Disabled offers carry a reason.
+    /// Empty for records that are running, have no swap, or are not Replace restores.
+    pub async fn operation_actions(&self, id: &RunId) -> AppResult<Vec<ActionOffer>> {
+        let rec = self.inner.history.load_operation(id)?;
+        let Some(r) = rec
+            .restore()
+            .filter(|r| r.mode == crate::history::RestoreMode::Replace)
+        else {
+            return Ok(Vec::new());
+        };
+        if lock(&self.inner.operation_cancels).contains_key(id) {
+            return Ok(Vec::new());
+        }
+        let inv = scan_operation_inventory(&*self.inner.ops, &rec, r, None).await;
+        Ok(retry::derive_operation_actions(&rec, Some(&inv)))
+    }
+
     /// Fix a preflight finding: drop a marked leftover (marker-verified) or `ROLLBACK PREPARED`
     /// a named prepared transaction on the target. Re-run preflight afterwards.
     pub async fn apply_preflight_fix(
@@ -995,6 +1135,17 @@ pub(crate) fn mark_workflow_succeeded(inner: &Inner, rec: &RunRecord) {
             }
         }
         _ => {}
+    }
+}
+
+/// Drop the oldest finished records beyond the retention caps (never one that is live or still
+/// offers recovery). Best effort: a failure only means the history stays larger.
+fn prune_history(history: &HistoryStore) {
+    if let Err(e) = history.prune(
+        crate::history::KEEP_RUNS_PER_WORKFLOW,
+        crate::history::KEEP_OPERATIONS,
+    ) {
+        tracing::warn!(error = %e, "could not prune the run history");
     }
 }
 
@@ -1161,7 +1312,8 @@ fn new_record(plan: &RunPlan) -> RunRecord {
             .map(|s| StepRecord::pending(s, strategy))
             .collect(),
         backup: plan.external_archive.as_ref().map(|(b, _)| b.clone()),
-        script: plan.script.clone(),
+        // The text stays in the plan, which runs it; the record keeps name, mode, hash and size.
+        script: plan.script.as_ref().map(ScriptRecord::redacted),
         locale: plan.locale.clone(),
         renames_completed: 0,
         swap_phase: None,
@@ -1191,7 +1343,7 @@ pub(crate) struct Runner {
     pub(crate) rec: RunRecord,
     pub(crate) sink: EventSink,
     pub(crate) cancel: RunCancel,
-    pub(crate) in_window: Arc<AtomicBool>,
+    pub(crate) in_window: SwapWindow,
     maint: Option<Arc<dyn MaintenanceOps>>,
     step_started: Option<Instant>,
     step_lines: Arc<Mutex<VecDeque<String>>>,
@@ -1205,7 +1357,7 @@ impl Runner {
         plan: RunPlan,
         sink: EventSink,
         cancel: RunCancel,
-        in_window: Arc<AtomicBool>,
+        in_window: SwapWindow,
     ) -> Self {
         let rec = new_record(&plan);
         Self {
@@ -1356,6 +1508,12 @@ impl Runner {
                 self.reuse_step(step);
                 continue;
             }
+            if i == begin_idx {
+                if let Err(e) = self.adopt_work_db().await {
+                    self.begin_step(step);
+                    return self.fail(step, e).await;
+                }
+            }
             if self.skip(step) {
                 self.mark_step(step, StepStatus::Skipped, None);
                 self.save_quiet();
@@ -1393,6 +1551,55 @@ impl Runner {
             }
         }
         self.succeed().await;
+    }
+
+    /// A retry that resumes against the retried run's work database takes it over: the database
+    /// must still carry that run's marker (and nothing else's), and is re-stamped with this run's
+    /// so every ownership check from here on (swap, "Complete the swap", drop/keep staging) sees
+    /// the database as this run's. Without it the marker keeps naming the old run and the new
+    /// run's own record could not act on the database it built on.
+    async fn adopt_work_db(&mut self) -> AppResult<()> {
+        let Some(resume) = self.plan.resume.clone().filter(|r| r.adopt_work_db) else {
+            return Ok(());
+        };
+        let role = match self.rec.strategy {
+            ReplaceStrategy::StagingSwap => MarkerRole::Staging,
+            ReplaceStrategy::DropFirst => MarkerRole::WorkTarget,
+        };
+        let db = self.plan.work_db().to_string();
+        let target = self.plan.target_db().to_string();
+        let wf_id = self.plan.workflow.id.0.clone();
+        let maint = self.maint().await?;
+        let dbs = maint.databases().await?;
+        let refuse = |why: String| AppError::new(ErrorKind::Refused, why);
+        let fact = dbs
+            .iter()
+            .find(|d| d.name == db)
+            .ok_or_else(|| refuse(format!("{db} no longer exists, so it cannot be reused")))?;
+        let marker = fact
+            .comment
+            .as_deref()
+            .and_then(Marker::parse)
+            .ok_or_else(|| {
+                refuse(format!(
+                    "{db} is not marked by pgWhy and may be a real database, so it was not reused"
+                ))
+            })?;
+        if marker.run_id != resume.retry_of.0
+            || marker.role != role
+            || marker.workflow_id != wf_id
+            || marker.original_target != target
+        {
+            return Err(refuse(format!(
+                "{db} is not the database of run {}, so it was not reused",
+                resume.retry_of
+            )));
+        }
+        let restamped = Marker::new(role, &self.rec.run_id.0, &wf_id, &target);
+        maint
+            .set_comment(&db, Some(&restamped.to_comment()))
+            .await?;
+        Ok(())
     }
 
     fn skip(&self, step: StepId) -> bool {
@@ -1449,7 +1656,7 @@ impl Runner {
         };
         let stem = format!("{}_{}", sanitize(db_name), ts);
         let out = unique_dump_path(&self.plan.backup_dir, &stem);
-        let log_dir = self.inner.history.log_dir(&self.rec.run_id);
+        let log_dir = self.inner.history.log_dir(&self.rec.run_id)?;
         std::fs::create_dir_all(&log_dir).map_err(|e| {
             AppError::new(ErrorKind::Disk, "could not create the run's log folder")
                 .with_detail(format!("{}: {e}", log_dir.display()))
@@ -1605,7 +1812,7 @@ impl Runner {
         let log = self
             .inner
             .history
-            .log_dir(&self.rec.run_id)
+            .log_dir(&self.rec.run_id)?
             .join("restore.log");
         if let Some(parent) = log.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1718,7 +1925,7 @@ impl Runner {
             let Some(script) = self.plan.script.clone() else {
                 return Ok(());
             };
-            self.rec.script = Some(script.clone());
+            self.rec.script = Some(script.redacted());
             let db = self.plan.work_db().to_string();
             let ctx = self.step_ctx(StepId::PostRestore);
             let ops = self.inner.ops.clone();
@@ -1825,7 +2032,7 @@ impl Runner {
         } else {
             (StepStatus::Failed, RunStatus::FailedAtStep)
         };
-        self.in_window.store(false, Ordering::SeqCst);
+        self.in_window.leave();
         self.end_step(step, step_status, Some(err.clone()));
         self.rec.failed_step = Some(step);
         self.rec.error = Some(err);
@@ -1865,6 +2072,7 @@ impl Runner {
         self.save_quiet();
         self.apply_retention();
         self.save_quiet();
+        prune_history(&self.inner.history);
         // Release server connections before announcing the end (the UI reconnects on it).
         self.maint = None;
         self.emit(RunEvent::RunFinished {
@@ -1940,6 +2148,66 @@ fn sanitize(name: &str) -> String {
 /// The run lock key for a connection id via the real manager (helper for the app layer).
 pub fn server_key_of(deps: &RealDeps, id: &ConnectionId) -> AppResult<ServerKey> {
     Ok(deps.manager.entry(id)?.server_key())
+}
+
+/// Live inventory of a Replace-restore's databases (target, staging, `_old`), keyed on the
+/// operation's own id as marker owner.
+pub(crate) async fn scan_operation_inventory(
+    ops: &dyn RefreshOps,
+    rec: &crate::history::OperationRecord,
+    r: &crate::history::RestoreDetail,
+    maint: Option<&dyn MaintenanceOps>,
+) -> Inventory {
+    let owned;
+    let maint: AppResult<&dyn MaintenanceOps> = match maint {
+        Some(m) if !m.is_closed() => Ok(m),
+        _ => match ops.maintenance(&r.target.connection_id).await {
+            Ok(m) => {
+                owned = m;
+                Ok(&*owned)
+            }
+            Err(e) => Err(e),
+        },
+    };
+    let target_name = r.target.database.clone();
+    let swap = r.swap.as_ref();
+    let staging = swap.and_then(|s| s.staging_db.clone());
+    let old = swap.and_then(|s| s.old_db.clone());
+    let mut inv = Inventory {
+        scanned_at: now_rfc3339(),
+        reachable: false,
+        error: None,
+        target: DbPresence {
+            name: target_name.clone(),
+            exists: false,
+            marker: None,
+            owned_by_run: false,
+            sessions: 0,
+        },
+        staging: None,
+        old: None,
+        sessions: Vec::new(),
+        source_reachable: None,
+        source_error: None,
+    };
+    match maint {
+        Err(e) => inv.error = Some(e),
+        Ok(m) => match m.databases().await {
+            Err(e) => inv.error = Some(e),
+            Ok(dbs) => {
+                let mut names = vec![target_name.clone()];
+                names.extend(staging.clone());
+                names.extend(old.clone());
+                let sessions = m.sessions(&names).await.unwrap_or_default();
+                inv.reachable = true;
+                inv.target = presence(&dbs, &target_name, &rec.id, &sessions);
+                inv.staging = staging.map(|s| presence(&dbs, &s, &rec.id, &sessions));
+                inv.old = old.map(|o| presence(&dbs, &o, &rec.id, &sessions));
+                inv.sessions = sessions;
+            }
+        },
+    }
+    inv
 }
 
 #[cfg(test)]

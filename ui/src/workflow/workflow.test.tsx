@@ -336,6 +336,7 @@ describe("workflow editor", () => {
     expect(calls.find((c) => c.cmd === "script_write")?.args).toEqual({
       id: "new-script",
       content: "DELETE FROM public.users;",
+      expected: null, // a script this tab has no fingerprint for: nothing to compare against
     });
   });
 });

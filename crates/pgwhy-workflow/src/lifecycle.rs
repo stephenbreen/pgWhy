@@ -102,6 +102,8 @@ impl Engine {
             format!("Create database {}", req.target.database),
         ));
         self.save_operation(&rec)?;
+        // Registered so app quit cancels it where it can, and waits for it.
+        let op = self.begin_operation(&rec.id, crate::ops::RunCancel::new());
 
         let maint = match self.maintenance(&req.target.connection_id).await {
             Ok(m) => m,
@@ -114,6 +116,9 @@ impl Engine {
         }
         self.save_operation(&rec)?;
 
+        if let Err(e) = op.check() {
+            return Err(self.fail(&mut rec, "create", e)?);
+        }
         if let Err(e) = maint
             .create_database(&req.target.database, req.locale.as_ref())
             .await
@@ -179,6 +184,8 @@ impl Engine {
             format!("Rename to {}", req.to),
         ));
         self.save_operation(&rec)?;
+        // Registered so app quit cancels it where it can, and waits for it.
+        let op = self.begin_operation(&rec.id, crate::ops::RunCancel::new());
 
         let _quiesce = match self
             .refresh_ops()
@@ -196,9 +203,15 @@ impl Engine {
         self.save_operation(&rec)?;
 
         let timeout = self.drain_timeout();
-        if let Err(e) =
-            swap::rename_with_drain(&*maint, &req.target.database, &req.to, timeout).await
-        {
+        // The rename is this verb's window: a cancel before it is honoured, one during it is
+        // refused, and quitting lets it finish within the grace period.
+        if let Err(e) = op.window().enter(Some(op.cancel())) {
+            return Err(self.fail(&mut rec, "rename", e)?);
+        }
+        let renamed =
+            swap::rename_with_drain(&*maint, &req.target.database, &req.to, timeout).await;
+        op.window().leave();
+        if let Err(e) = renamed {
             return Err(self.fail(&mut rec, "rename", e)?);
         }
 
@@ -240,6 +253,8 @@ impl Engine {
             format!("Terminate sessions on {} and drop it", req.target.database),
         ));
         self.save_operation(&rec)?;
+        // Registered so app quit cancels it where it can, and waits for it.
+        let op = self.begin_operation(&rec.id, crate::ops::RunCancel::new());
 
         let _quiesce = match self
             .refresh_ops()
@@ -268,7 +283,17 @@ impl Engine {
         rec.step_mut("drop").expect("pushed above").start();
         self.save_operation(&rec)?;
         let timeout = self.drain_timeout();
-        if let Err(e) = swap::drop_with_drain(&*maint, &req.target.database, timeout).await {
+        if let Err(e) = op.check() {
+            return Err(self.fail(&mut rec, "drop", e)?);
+        }
+        if let Err(e) = swap::drop_with_drain_cancellable(
+            &*maint,
+            &req.target.database,
+            timeout,
+            Some(op.cancel()),
+        )
+        .await
+        {
             return Err(self.fail(&mut rec, "drop", e)?);
         }
 
@@ -284,7 +309,11 @@ impl Engine {
         if let Some(s) = rec.step_mut(step) {
             s.fail(error.clone());
         }
-        rec.status = RunStatus::FailedAtStep;
+        rec.status = match error.kind {
+            ErrorKind::Cancelled if self.is_shutting_down() => RunStatus::Interrupted,
+            ErrorKind::Cancelled => RunStatus::Cancelled,
+            _ => RunStatus::FailedAtStep,
+        };
         rec.failed_step = Some(step.to_string());
         rec.finished_at = Some(crate::staging::now_rfc3339());
         rec.error = Some(error.clone());

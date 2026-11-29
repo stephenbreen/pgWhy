@@ -296,6 +296,10 @@ pub(crate) async fn run_backup(
     request: &BackupRequest,
     events: Option<&Channel<BackupEvent>>,
 ) -> AppResult<BackupDone> {
+    // Registered before the first await, so a cancel during the setup below is not lost: the
+    // runner refuses to start a child whose handle is already cancelled.
+    let cancel = CancelHandle::new();
+    let _track_guard = state.backups.track_guard(backup_id, cancel.clone());
     // Before anything connects, so a bad choice can be corrected on the spot.
     let save_as = request
         .save_as
@@ -369,8 +373,8 @@ pub(crate) async fn run_backup(
         }
     };
     let (endpoint, password, _lease) = state.tool_endpoint(&entry, database).await?;
-    let ctx = state.run_context()?;
-    let _track_guard = state.backups.track_guard(backup_id, ctx.cancel.clone());
+    let mut ctx = state.run_context()?;
+    ctx.cancel = cancel;
     send(
         events,
         BackupEvent::Started {
