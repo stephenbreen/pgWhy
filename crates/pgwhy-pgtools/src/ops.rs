@@ -297,6 +297,14 @@ pub async fn restore_plain_sql(
         .with_hint("Choose an existing .sql backup file")
         .with_data(json!({ "tool": "psql", "cause": FailureCause::ArchiveCorrupt })));
     }
+    // Always checked here, immediately before the file is handed to psql, so no caller can run
+    // an unchecked dump (preflight runs the same check earlier to report it up front).
+    let scan_path = sql_path.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::plainsql::check_plain_sql_restorable(&scan_path))
+        .await
+        .map_err(|e| {
+            AppError::new(ErrorKind::Internal, format!("SQL backup scan failed: {e}"))
+        })??;
     let mut args: Vec<OsString> = vec!["--no-psqlrc".into(), "--echo-errors".into()];
     if opts.error_policy == ErrorPolicy::ExitOnError {
         args.push("--set".into());
@@ -310,7 +318,12 @@ pub async fn restore_plain_sql(
     spec.endpoint = Some(endpoint.clone());
     spec.password = password.cloned();
     spec.log_path = opts.log_path.clone();
-    let run = run_child(&spec, ctx, &mut on_progress).await?;
+    let mut run = run_child(&spec, ctx, &mut on_progress).await?;
+    // Without ON_ERROR_STOP psql exits 0 despite failing statements; continue-then-fail makes
+    // them a failure naming the statements, exactly as for pg_restore.
+    if run.success && !run.failed_items.is_empty() {
+        run.success = false;
+    }
     Ok(RestoreOutcome {
         run: run.into_result()?,
     })

@@ -271,12 +271,36 @@ describe("editor tab", () => {
     expect(tree).toHaveTextContent("Seq Scan");
     expect(tree).toHaveTextContent("users_pkey");
     expect(tree).toHaveTextContent(/25\.0× underestimated/);
-    expect(screen.getByText("rolled back safely")).toBeInTheDocument();
+    expect(screen.getByText(/rolled back/)).toBeInTheDocument();
     expect(screen.getByText(/90% cache/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "JSON" }));
     expect(screen.queryByRole("list", { name: "Plan tree" })).not.toBeInTheDocument();
     expect(screen.getByText(/"Node Type": "Hash Join"/)).toBeInTheDocument();
+  });
+
+  it("ANALYZE with a transaction open asks first, then retries with inTransactionOk", async () => {
+    const user = userEvent.setup();
+    const calls: { cmd: string; args: Record<string, unknown> }[] = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args: args as Record<string, unknown> });
+      if (cmd === "editor_open")
+        return { handle: 7, connection_id: "c1", database: "app", purpose: "editor_tab", server_version_num: 160000, backend_pid: 9, tls: "plaintext" };
+      if (cmd === "editor_explain") {
+        if (!(args as Record<string, unknown>).inTransactionOk)
+          throw { kind: "refused", class: "fix_then_retry", message: "txn open", data: { code: "analyze_in_transaction" } };
+        return { analyze: true, buffers: true, rolled_back: false, statement: "SELECT 1", duration_ms: 1, plan: [{ Plan: { "Node Type": "Result" } }] };
+      }
+      return null;
+    });
+    render(<App />);
+    act(() => void openEditorTab("c1", "app", { text: "SELECT 1;" }));
+    await user.click(await screen.findByRole("button", { name: "Analyze" }));
+    expect(await screen.findByText(/will really run the statement inside it/)).toBeInTheDocument();
+    expect(calls.filter((c) => c.cmd === "editor_explain")).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "Run ANALYZE in transaction" }));
+    expect(await screen.findByRole("list", { name: "Plan tree" })).toBeInTheDocument();
+    expect(calls.filter((c) => c.cmd === "editor_explain")[1].args).toMatchObject({ inTransactionOk: true });
   });
 
   it("records executed queries in searchable History and loads them back into the editor", async () => {
@@ -299,6 +323,32 @@ describe("editor tab", () => {
     await user.clear(search);
     await user.click(screen.getByRole("button", { name: "Load" }));
     expect(document.querySelector(".cm-content")?.textContent).toContain("SELECT count(*) FROM public.users;");
+  });
+
+  it("loading from History asks before replacing unsaved edits", async () => {
+    const user = userEvent.setup();
+    backend((emit) => {
+      emit({ type: "statement_done", index: 0, command: "SELECT", rows_affected: 1, duration_ms: 5, truncated: false });
+      emit(finished());
+    });
+    render(<App />);
+    act(() => void openEditorTab("c1", "app", { text: "SELECT 42;" }));
+    await user.click(await screen.findByRole("button", { name: /Run/ }));
+    await screen.findByText(/1 statement, 0 errors/);
+    const tabId = Object.keys(useEditors.getState().tabs)[0];
+    act(() => useEditors.getState().patch(tabId, { dirty: true }));
+    await user.click(screen.getByRole("tab", { name: /History/ }));
+    await user.click(await screen.findByRole("button", { name: "Load" }));
+    // same text as the buffer: nothing to lose, so no prompt; edit it, then load again
+    act(() => {
+      const view = EditorView.findFromDOM(document.querySelector<HTMLElement>(".cm-content")!)!;
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: "SELECT my_unsaved;" } });
+    });
+    await user.click(screen.getByRole("button", { name: "Load" }));
+    expect(await screen.findByText(/Your unsaved edits will be lost/)).toBeInTheDocument();
+    expect(document.querySelector(".cm-content")?.textContent).toContain("my_unsaved");
+    await user.click(screen.getByRole("button", { name: "Replace" }));
+    expect(document.querySelector(".cm-content")?.textContent).toContain("SELECT 42;");
   });
 
   it("toggles the results pane via Ctrl+R event and renders a horizontal resize splitter", async () => {

@@ -1346,3 +1346,83 @@ async fn backup_never_clobbers_a_file_created_mid_run_or_a_preexisting_partial()
     left.sort();
     assert_eq!(left, vec!["c.dump", "d.dump", "d.dump.partial"]);
 }
+
+#[tokio::test]
+async fn plain_sql_restore_that_continues_past_errors_still_fails() {
+    let e = env();
+    let body = r#"
+echo 'psql:/tmp/d.sql:12: ERROR:  relation "t1" already exists' >&2
+echo 'psql:/tmp/d.sql:30: ERROR:  duplicate key value violates unique constraint "k"' >&2
+exit 0
+"#;
+    let bin = stub(&e.bin, "psql", "16.4", body);
+    let psql = tool(&bin, ToolKind::Psql, 16);
+    std::fs::create_dir_all(&e.out).unwrap();
+    let sql = e.out.join("d.sql");
+    std::fs::write(&sql, "select 1;\n").unwrap();
+    let staging = endpoint().with_dbname("shop_staging_x");
+    let opts = RestoreOptions {
+        error_policy: ErrorPolicy::ContinueOnError,
+        ..Default::default()
+    };
+    let err = restore_plain_sql(&psql, &staging, None, &sql, &opts, &ctx(&e), |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        FailureCause::from_error(&err),
+        Some(FailureCause::ObjectErrors)
+    );
+    let data = err.data.unwrap();
+    assert_eq!(data["failed_items"].as_array().unwrap().len(), 2);
+    assert!(data["failed_items"][0]["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("relation"));
+}
+
+#[tokio::test]
+async fn plain_sql_restore_refuses_a_dump_that_would_leave_the_staging_database() {
+    let e = env();
+    let bin = stub(&e.bin, "psql", "16.4", "exit 0");
+    let psql = tool(&bin, ToolKind::Psql, 16);
+    std::fs::create_dir_all(&e.out).unwrap();
+    let sql = e.out.join("d.sql");
+    std::fs::write(
+        &sql,
+        "DROP DATABASE shop;\nCREATE DATABASE shop;\n\\connect shop\n",
+    )
+    .unwrap();
+    let staging = endpoint().with_dbname("shop_staging_x");
+    let err = restore_plain_sql(
+        &psql,
+        &staging,
+        None,
+        &sql,
+        &RestoreOptions::default(),
+        &ctx(&e),
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Config);
+    assert_eq!(err.data.unwrap()["cause"], "plain_sql_unsafe");
+    assert!(
+        records(&e.bin, "psql").is_empty(),
+        "psql must not be started"
+    );
+}
+
+#[test]
+fn arbitrary_text_is_not_detected_as_a_plain_sql_dump() {
+    let e = env();
+    std::fs::create_dir_all(&e.out).unwrap();
+    let txt = e.out.join("notes.txt");
+    std::fs::write(&txt, "just some notes\n\\! echo hi\n").unwrap();
+    assert_eq!(detect_archive_kind(&txt), None);
+    let dump = e.out.join("backup.bak");
+    std::fs::write(&dump, "--\n-- PostgreSQL database dump\n--\n\nSELECT 1;\n").unwrap();
+    assert_eq!(detect_archive_kind(&dump), Some(ArchiveKind::PlainSql));
+    let sql = e.out.join("x.SQL");
+    std::fs::write(&sql, "select 1;").unwrap();
+    assert_eq!(detect_archive_kind(&sql), Some(ArchiveKind::PlainSql));
+}

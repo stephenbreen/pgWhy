@@ -74,6 +74,11 @@ pub enum LineEvent {
 /// Classify one stderr line. Never panics; unknown shapes → [`LineEvent::Unknown`].
 pub fn parse_line(tool: ToolKind, line: &str) -> LineEvent {
     let line = line.trim_end();
+    if tool == ToolKind::Psql {
+        if let Some(ev) = psql_script_event(line) {
+            return ev;
+        }
+    }
     let body = strip_prog_prefix(line);
     let Some(body) = body else {
         return LineEvent::Unknown;
@@ -103,6 +108,53 @@ pub fn parse_line(tool: ToolKind, line: &str) -> LineEvent {
         ToolKind::PgDump => parse_dump(body),
         ToolKind::PgRestore => parse_restore(body),
         ToolKind::Psql => LineEvent::Unknown,
+    }
+}
+
+/// The text after `psql:<file>:<line>: ` in a script-error line, e.g.
+/// `psql:/tmp/x.sql:12: ERROR:  relation "t" does not exist`. The file name may itself contain
+/// `:` (Windows drive letters), so the position is the last `:<digits>: ` before the severity.
+fn psql_script_body(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("psql:")
+        .or_else(|| line.strip_prefix("psql.exe:"))?;
+    let mut best = None;
+    for (i, _) in rest.match_indices(": ") {
+        let head = &rest[..i];
+        let digits = head.rsplit(':').next().unwrap_or("");
+        if !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && head.len() > digits.len()
+        {
+            best = Some(&rest[i + 2..]);
+            // The first match is the file:line prefix; later ": " belong to the message.
+            break;
+        }
+    }
+    best
+}
+
+fn psql_script_event(line: &str) -> Option<LineEvent> {
+    let body = psql_script_body(line)?;
+    for (sev, is_err) in [("ERROR:", true), ("FATAL:", true), ("WARNING:", false)] {
+        if let Some(rest) = body.strip_prefix(sev) {
+            let msg = rest.trim_start().to_string();
+            return Some(if is_err {
+                LineEvent::Error(msg)
+            } else {
+                LineEvent::Warning(msg)
+            });
+        }
+    }
+    None
+}
+
+/// The error message when `line` is a psql script-error line (`psql:<file>:<n>: ERROR:  ...`);
+/// these are statement failures that psql survives without `ON_ERROR_STOP`.
+pub fn psql_script_error(line: &str) -> Option<String> {
+    match psql_script_event(line.trim_end())? {
+        LineEvent::Error(m) => Some(m),
+        _ => None,
     }
 }
 

@@ -1,7 +1,39 @@
 // Typed runtime parameters editor ({{param_name}}) for Workflows v2.
 // Secret parameters never store a default value on disk.
 
+import { useState } from "react";
 import type * as w from "../lib/ipc/workflow";
+
+const TOKEN = (name: string) => `{{${name}}}`;
+
+/** Count references to a parameter: {kind:"param"} cells and {{name}} tokens in any string. */
+export function countParamRefs(node: unknown, name: string): number {
+  if (typeof node === "string") return node.split(TOKEN(name)).length - 1;
+  if (Array.isArray(node)) return node.reduce<number>((n, x) => n + countParamRefs(x, name), 0);
+  if (node && typeof node === "object") {
+    const o = node as Record<string, unknown>;
+    let n = o.kind === "param" && o.name === name ? 1 : 0;
+    for (const [k, v] of Object.entries(o)) if (!(k === "name" && o.kind === "param")) n += countParamRefs(v, name);
+    return n;
+  }
+  return 0;
+}
+
+/** Rewrite references from one parameter name to another. */
+export function renameParamRefs<T>(node: T, from: string, to: string): T {
+  const walk = (x: unknown): unknown => {
+    if (typeof x === "string") return x.split(TOKEN(from)).join(TOKEN(to));
+    if (Array.isArray(x)) return x.map(walk);
+    if (x && typeof x === "object") {
+      const o = x as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(o)) out[k] = o.kind === "param" && k === "name" && v === from ? to : walk(v);
+      return out;
+    }
+    return x;
+  };
+  return walk(node) as T;
+}
 
 const PARAM_KINDS: { value: w.ParamType; label: string }[] = [
   { value: "text", label: "Text" },
@@ -12,11 +44,19 @@ const PARAM_KINDS: { value: w.ParamType; label: string }[] = [
 
 export function ParamsEditor({
   params,
+  steps = [],
   onChange,
+  onRenameRefs,
 }: {
   params: w.WorkflowParam[];
+  steps?: w.WorkflowStep[];
   onChange: (next: w.WorkflowParam[]) => void;
+  /** update references to a renamed parameter in the steps */
+  onRenameRefs?: (from: string, to: string) => void;
 }) {
+  // a rename is offered once the name field loses focus, not on every keystroke
+  const [focusName, setFocusName] = useState<{ idx: number; name: string } | null>(null);
+  const [offer, setOffer] = useState<{ from: string; to: string; count: number } | null>(null);
   const update = (index: number, patch: Partial<w.WorkflowParam>) => {
     const next = params.map((p, i) => {
       if (i !== index) return p;
@@ -53,6 +93,23 @@ export function ParamsEditor({
           + Add parameter
         </button>
       </div>
+      {offer && (
+        <div className="editor-banner" role="alert">
+          <span>
+            {offer.count} {offer.count === 1 ? "reference" : "references"} in steps still use <code className="mono">{TOKEN(offer.from)}</code>.
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              onRenameRefs?.(offer.from, offer.to);
+              setOffer(null);
+            }}
+          >
+            Update to {TOKEN(offer.to)}
+          </button>
+          <button type="button" onClick={() => setOffer(null)}>Leave as is</button>
+        </div>
+      )}
       {params.length === 0 ? (
         <p className="muted wf-empty-hint">No runtime parameters declared.</p>
       ) : (
@@ -66,6 +123,15 @@ export function ParamsEditor({
                   className="mono"
                   value={p.name}
                   placeholder="test_password"
+                  onFocus={() => setFocusName({ idx, name: p.name })}
+                  onBlur={() => {
+                    if (!onRenameRefs || !focusName || focusName.idx !== idx) return;
+                    const from = focusName.name;
+                    setFocusName(null);
+                    if (!from || !p.name || from === p.name) return;
+                    const count = countParamRefs(steps, from);
+                    if (count > 0) setOffer({ from, to: p.name, count });
+                  }}
                   onChange={(e) => update(idx, { name: e.target.value })}
                   required
                 />

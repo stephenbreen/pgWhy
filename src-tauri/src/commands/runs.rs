@@ -30,6 +30,30 @@ fn caller_warnings(state: &AppState, target: &ConnectionId, database: &str) -> V
     w
 }
 
+/// Every way the webview can name the archive to restore goes through the path grants: the
+/// explicit `archive_path`, and the run-time parameter preflight falls back to when that is
+/// absent. Unchecked, the parameter would let any readable file be fed to the restore.
+fn check_archive_choice(
+    state: &AppState,
+    wf: &pgwhy_workflow::RefreshWorkflow,
+    opts: &mut pgwhy_workflow::PreflightOptions,
+) -> AppResult<()> {
+    if let Some(p) = &opts.archive_path {
+        opts.archive_path = Some(state.check_path(p, false)?);
+        return Ok(());
+    }
+    if let pgwhy_workflow::WorkflowSource::FromBackupFile {
+        archive: pgwhy_workflow::BackupSource::PromptAtRun { param: Some(param) },
+    } = wf.effective_source()
+    {
+        if let Some(value) = opts.params.get(&param).filter(|v| !v.trim().is_empty()) {
+            let checked = state.check_path(std::path::Path::new(value.trim()), false)?;
+            opts.archive_path = Some(checked);
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn workflow_preflight(
     state: State<'_, AppState>,
@@ -38,9 +62,7 @@ pub async fn workflow_preflight(
 ) -> AppResult<PreflightReport> {
     let wf = state.workflow_store().get(&workflow_id)?;
     let mut opts = options.unwrap_or_default();
-    if let Some(p) = &opts.archive_path {
-        opts.archive_path = Some(state.check_path(p, false)?);
-    }
+    check_archive_choice(&state, &wf, &mut opts)?;
     if let pgwhy_workflow::WorkflowSource::FromBackupFile {
         archive: pgwhy_workflow::BackupSource::FixedPath { path },
     } = wf.effective_source()
@@ -63,8 +85,14 @@ pub async fn workflow_retry_preflight(
 ) -> AppResult<PreflightReport> {
     let run = state.engine().get_run(&run_id)?;
     let mut opts = options.unwrap_or_default();
-    if let Some(p) = &opts.archive_path {
-        opts.archive_path = Some(state.check_path(p, false)?);
+    match state.workflow_store().get(&run.workflow_id) {
+        Ok(wf) => check_archive_choice(&state, &wf, &mut opts)?,
+        // the workflow is gone: the retry is refused further down, but never with an unchecked path
+        Err(_) => {
+            if let Some(p) = &opts.archive_path {
+                opts.archive_path = Some(state.check_path(p, false)?);
+            }
+        }
     }
     let warnings = caller_warnings(&state, &run.target.connection_id, &run.target.database);
     Ok(state
@@ -198,6 +226,7 @@ pub async fn run_action(
     state: State<'_, AppState>,
     run_id: RunId,
     action: ActionKind,
+    typed_name: Option<String>,
 ) -> AppResult<RunRecord> {
     if action == ActionKind::Retry {
         return Err(
@@ -205,7 +234,11 @@ pub async fn run_action(
                 .with_hint("use workflow_retry_preflight"),
         );
     }
-    let rec = state.engine().perform(&run_id, action).await?;
+    // Staging and Production targets need the database name typed, as starting a run does.
+    let rec = state
+        .engine()
+        .perform_confirmed(&run_id, action, typed_name.as_deref())
+        .await?;
     if matches!(action, ActionKind::CompleteSwap | ActionKind::RollbackSwap) {
         state
             .introspector

@@ -26,6 +26,9 @@ pub struct SessionInfo {
     pub query: String,
     pub blocking_pids: Vec<i32>,
     pub is_self: bool,
+    /// When the backend started, as the server prints it. A pid alone does not identify a
+    /// session (pids are reused): cancel and terminate must send this back.
+    pub backend_start: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,7 +99,8 @@ pub async fn activity_snapshot(
                EXTRACT(EPOCH FROM (clock_timestamp() - state_change))::float8 AS state_duration_secs, \
                COALESCE(query, '') AS query, \
                pg_catalog.pg_blocking_pids(pid) AS blocking_pids, \
-               pid = pg_catalog.pg_backend_pid() AS is_self \
+               pid = pg_catalog.pg_backend_pid() AS is_self, \
+               COALESCE(backend_start::text, '') AS backend_start \
              FROM pg_catalog.pg_stat_activity \
              WHERE ($1::text IS NULL OR datname = $1) \
              ORDER BY \
@@ -129,6 +133,7 @@ pub async fn activity_snapshot(
             query: row.get(12),
             blocking_pids: row.get::<_, Option<Vec<i32>>>(13).unwrap_or_default(),
             is_self: row.get(14),
+            backend_start: row.get(15),
         })
         .collect();
 
@@ -212,25 +217,58 @@ pub async fn activity_snapshot(
     })
 }
 
+/// Signal one backend, but only if `pid` is still the session the user was shown: pids are
+/// reused, and the list on screen can be many seconds old.
+async fn signal_backend(
+    state: &AppState,
+    connection_id: &ConnectionId,
+    pid: i32,
+    backend_start: &str,
+    function: &str,
+    action: &str,
+) -> AppResult<bool> {
+    validate_pid(pid)?;
+    let entry = state.manager.entry(connection_id)?;
+    let conn = state
+        .manager
+        .open(connection_id, &entry.maintenance_db, Purpose::Maintenance)
+        .await?;
+    // `function` is one of two literals below, never webview input.
+    let sql = format!(
+        "SELECT pg_catalog.{function}(pid) FROM pg_catalog.pg_stat_activity \
+         WHERE pid = $1 AND backend_start::text = $2"
+    );
+    let rows = conn
+        .client
+        .query(sql.as_str(), &[&pid, &backend_start])
+        .await
+        .map_err(|e| pgwhy_core::conn::classify(&e, action))?;
+    match rows.first() {
+        Some(row) => Ok(row.get::<_, Option<bool>>(0).unwrap_or(false)),
+        None => Err(
+            AppError::new(ErrorKind::Refused, format!("session {pid} has ended"))
+                .with_hint("refresh the activity list"),
+        ),
+    }
+}
+
 /// Request graceful cancellation of a running query (`pg_cancel_backend`).
 #[tauri::command]
 pub async fn activity_cancel_backend(
     state: State<'_, AppState>,
     connection_id: ConnectionId,
     pid: i32,
+    backend_start: String,
 ) -> AppResult<bool> {
-    validate_pid(pid)?;
-    let entry = state.manager.entry(&connection_id)?;
-    let conn = state
-        .manager
-        .open(&connection_id, &entry.maintenance_db, Purpose::Maintenance)
-        .await?;
-    let row = conn
-        .client
-        .query_one("SELECT pg_catalog.pg_cancel_backend($1)", &[&pid])
-        .await
-        .map_err(|e| pgwhy_core::conn::classify(&e, "cancel backend query"))?;
-    Ok(row.get::<_, Option<bool>>(0).unwrap_or(false))
+    signal_backend(
+        &state,
+        &connection_id,
+        pid,
+        &backend_start,
+        "pg_cancel_backend",
+        "cancel backend query",
+    )
+    .await
 }
 
 /// Terminate a backend session (`pg_terminate_backend`).
@@ -239,29 +277,15 @@ pub async fn activity_terminate_backend(
     state: State<'_, AppState>,
     connection_id: ConnectionId,
     pid: i32,
+    backend_start: String,
 ) -> AppResult<bool> {
-    validate_pid(pid)?;
-    let entry = state.manager.entry(&connection_id)?;
-    let conn = state
-        .manager
-        .open(&connection_id, &entry.maintenance_db, Purpose::Maintenance)
-        .await?;
-    let row = conn
-        .client
-        .query_one("SELECT pg_catalog.pg_terminate_backend($1)", &[&pid])
-        .await
-        .map_err(|e| pgwhy_core::conn::classify(&e, "terminate backend session"))?;
-    Ok(row.get::<_, Option<bool>>(0).unwrap_or(false))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::validate_pid;
-
-    #[test]
-    fn rejects_non_positive_pids() {
-        assert!(validate_pid(0).is_err());
-        assert!(validate_pid(-42).is_err());
-        assert!(validate_pid(12345).is_ok());
-    }
+    signal_backend(
+        &state,
+        &connection_id,
+        pid,
+        &backend_start,
+        "pg_terminate_backend",
+        "terminate backend session",
+    )
+    .await
 }

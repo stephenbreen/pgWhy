@@ -24,11 +24,16 @@ function extractRoot(raw: unknown): ExplainRoot | null {
   return first as ExplainRoot;
 }
 
-function enrich(node: ExplainNode): Omit<EnrichedNode, "sharePct"> {
-  const children = (node.Plans ?? []).map(enrich);
+/** `workers`: how many processes ran this subtree in parallel (1 outside a Gather). Under a Gather the
+ * per-worker loops add up to CPU time, not elapsed time, so they are divided out of the time. */
+function enrich(node: ExplainNode, workers = 1): Omit<EnrichedNode, "sharePct"> {
+  const isGather = node["Node Type"] === "Gather" || node["Node Type"] === "Gather Merge";
+  const childWorkers = isGather ? (Number(node["Workers Launched"]) || 0) + 1 : workers;
+  const children = (node.Plans ?? []).map((c) => enrich(c, childWorkers));
   const loops = node["Actual Loops"] ?? 1;
+  const timeLoops = Math.max(1, loops / workers);
   const inclusiveTime =
-    typeof node["Actual Total Time"] === "number" ? node["Actual Total Time"] * loops : null;
+    typeof node["Actual Total Time"] === "number" ? node["Actual Total Time"] * timeLoops : null;
   const childInclusive = children.reduce((acc, c) => acc + (c.inclusiveTime ?? 0), 0);
   const selfTime = inclusiveTime != null ? Math.max(0, inclusiveTime - childInclusive) : null;
 
@@ -251,7 +256,7 @@ export function ExplainPlanView({ output }: { output: ExplainOutput }) {
         <span className="plan-badge" data-analyze={output.analyze || undefined}>
           {output.analyze ? (output.buffers ? "EXPLAIN ANALYZE · BUFFERS" : "EXPLAIN ANALYZE") : "EXPLAIN (estimate)"}
         </span>
-        {output.rolled_back && <span className="plan-badge safe">rolled back safely</span>}
+        {output.rolled_back && <span className="plan-badge safe" title="The transaction was rolled back. Sequences, notifications and external side effects are not undone.">rolled back (side effects outside the transaction remain)</span>}
         {typeof root["Planning Time"] === "number" && (
           <span>
             Planning: <b className="mono">{fmtMs(root["Planning Time"])}</b>

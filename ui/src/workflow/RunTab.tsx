@@ -59,7 +59,7 @@ const SECRET_LABEL: Record<r.SecretNeed, string> = {
 
 function SecretPrompt({ need, onSaved }: { need: r.MissingSecret; onSaved: () => void }) {
   const [value, setValue] = useState("");
-  const [persist, setPersist] = useState(true);
+  const [persist, setPersist] = useState(false);
   const [error, setError] = useState<AppError | null>(null);
   return (
     <form
@@ -129,11 +129,15 @@ function ArchivePromptBar({
   );
 }
 
+const STEP_DESTRUCTIVE = new Set(["delete_rows", "update_mask", "sql"]);
+
 function Preflight({
   report,
   workflowId,
   workflow,
   archivePath,
+  checkedArchive,
+  checkedWorkflow,
   onArchivePathChange,
   onRecheck,
   onStart,
@@ -143,6 +147,8 @@ function Preflight({
   workflowId: string;
   workflow?: RefreshWorkflow;
   archivePath: string;
+  checkedArchive: string;
+  checkedWorkflow: string;
   onArchivePathChange: (p: string) => void;
   onRecheck: (overrideArchivePath?: string) => void;
   onStart: (remember: boolean, opts?: r.StartRunOptions) => void;
@@ -158,6 +164,8 @@ function Preflight({
     () => (c?.parameters && c.parameters.length > 0 ? c.parameters : (workflow?.parameters ?? [])),
     [c?.parameters, workflow?.parameters],
   );
+
+  const pipelineSteps = (workflow?.steps ?? []).filter((st) => st.enabled);
 
   const [remember, setRemember] = useState(false);
   const [typedName, setTypedName] = useState("");
@@ -206,6 +214,9 @@ function Preflight({
     [parameters, paramValues, secretValues],
   );
 
+  // the archive reaches the backend only through a check: a path edited since then was not checked
+  const archiveStale = needsArchivePick && archivePath.trim() !== checkedArchive;
+  const workflowStale = !!workflow && checkedWorkflow !== "" && JSON.stringify(workflow) !== checkedWorkflow;
   const failing = report.checks.some((x) => x.status === "fail");
   const typedNameMissing = !!c?.requires_typed_name && typedName.trim() !== c.target_db;
   const blocked =
@@ -215,6 +226,8 @@ function Preflight({
     !c ||
     !report.ticket ||
     typedNameMissing ||
+    archiveStale ||
+    workflowStale ||
     missingRequiredParams.length > 0;
 
   const handleStart = () => {
@@ -260,6 +273,17 @@ function Preflight({
           onRecheck={(p) => onRecheck(p)}
           busy={busy}
         />
+      )}
+      {archiveStale && (
+        <p className="warn-note" role="status">The archive path changed since it was checked. Click Check archive to re-check it before starting.</p>
+      )}
+      {workflowStale && (
+        <p className="warn-note" role="status">This workflow was edited after the checks ran. Re-check before starting.</p>
+      )}
+      {!c && (
+        <div className="actions">
+          <button type="button" onClick={() => onRecheck()} disabled={busy}>Re-check</button>
+        </div>
       )}
       <section aria-label="Checks">
         <h3>Checks</h3>
@@ -308,6 +332,20 @@ function Preflight({
                 {report.retry && ` This retry begins at "${report.retry.begins_at}"${report.retry.reuses_backup ? " and reuses the existing backup" : ""}.`}
               </p>
             </>
+          )}
+
+          {pipelineSteps.length > 0 && (
+            <section aria-label="Pipeline steps to run">
+              <h4>Pipeline steps that will run</h4>
+              <ol className="wf-run-steps">
+                {pipelineSteps.map((st) => (
+                  <li key={st.id}>
+                    <b>{st.name}</b> <span className="muted">({st.kind.replace(/_/g, " ")})</span>
+                    {STEP_DESTRUCTIVE.has(st.kind) && <span className="wf-step-badge" data-kind="destructive"> Changes data</span>}
+                  </li>
+                ))}
+              </ol>
+            </section>
           )}
 
           {parameters.length > 0 && (
@@ -567,6 +605,9 @@ export function RunTab({ tab }: { tab: Tab }) {
   const ticket = useRef<string | null>(null);
   const runRef = useRef<string | null>(data.runId ?? null);
   const archivePathRef = useRef("");
+  // what the last preflight was run against: the archive path and the workflow definition
+  const [checkedArchive, setCheckedArchive] = useState("");
+  const [checkedWorkflow, setCheckedWorkflow] = useState("");
   const updateTab = useWorkspace((s) => s.updateTab);
 
   const runPreflight = useCallback(async (retry?: { runId: string; from: r.StepId }, overrideArchivePath?: string) => {
@@ -574,6 +615,8 @@ export function RunTab({ tab }: { tab: Tab }) {
     setPhase({ kind: "checking" });
     if (ticket.current) void r.discardPreflight(ticket.current);
     const chosenArchive = (overrideArchivePath ?? archivePathRef.current).trim();
+    setCheckedArchive(chosenArchive);
+    setCheckedWorkflow(JSON.stringify(useWorkflows.getState().workflows.find((x) => x.id === data.workflowId) ?? null));
     const opts: r.PreflightOptions | undefined = chosenArchive ? { archive_path: chosenArchive } : undefined;
     try {
       const report = retry
@@ -593,7 +636,7 @@ export function RunTab({ tab }: { tab: Tab }) {
         report.missing_secrets.length === 0 &&
         !report.checks.some((x) => x.status === "fail")
       ) {
-        await start(report, false);
+        if (!(await start(report, false))) setPhase({ kind: "preflight", report: { ...report, ticket: null } });
         return;
       }
       setPhase({ kind: "preflight", report });
@@ -609,12 +652,14 @@ export function RunTab({ tab }: { tab: Tab }) {
     setPhase((p) => (p.kind === "run" && p.runId === runId && !(p.record && p.record.status !== "running" && record.status === "running") ? { ...p, record } : p));
   const fetchSeq = useRef(0);
 
-  const start = async (report: r.PreflightReport, remember: boolean, opts?: r.StartRunOptions) => {
-    if (!report.ticket || !report.confirmation) return;
+  const start = async (report: r.PreflightReport, remember: boolean, opts?: r.StartRunOptions): Promise<boolean> => {
+    if (!report.ticket || !report.confirmation) return false;
     setBusy(true);
     setError(null);
+    let started = false;
     try {
       const runId = await r.startRun(report.ticket, report.confirmation.fingerprint, remember, opts);
+      started = true;
       ticket.current = null;
       runRef.current = runId;
       setLive({});
@@ -624,9 +669,12 @@ export function RunTab({ tab }: { tab: Tab }) {
       mergeRecord(runId, await r.getRun(runId));
     } catch (e) {
       setError(toAppError(e));
+      // the engine refused the start: the ticket is spent, so the start button must not look usable
+      if (!started) setPhase({ kind: "preflight", report: { ...report, ticket: null } });
     } finally {
       setBusy(false);
     }
+    return started;
   };
 
   useEffect(() => {
@@ -673,16 +721,24 @@ export function RunTab({ tab }: { tab: Tab }) {
     return () => setCloseGuard(tab.id, null);
   }, [tab.id]);
 
-  const act = async (rec: r.RunRecord, a: r.ActionOffer) => {
+  // A recovery action on a Staging or Production target needs the database name typed, like
+  // starting a run does. The engine decides (it knows the connection's current tag): its refusal
+  // opens the prompt.
+  const [confirmAction, setConfirmAction] = useState<{ offer: r.ActionOffer; typed: string } | null>(null);
+  const act = async (rec: r.RunRecord, a: r.ActionOffer, typed?: string) => {
     setError(null);
     if (a.kind === "retry" && a.retry) return runPreflight({ runId: rec.run_id, from: a.retry.from });
     setBusy(true);
     try {
-      const next = await r.runAction(rec.run_id, a.kind);
+      const next = await r.runAction(rec.run_id, a.kind, typed);
+      setConfirmAction(null);
       setPhase({ kind: "run", runId: rec.run_id, record: next });
       if (a.kind === "complete_swap" || a.kind === "rollback_swap") useTrees.getState().invalidate(next.target.connection_id, next.target.database);
     } catch (e) {
-      setError(toAppError(e));
+      const err = toAppError(e);
+      if (typed === undefined && err.kind === "refused" && /^type the database name/i.test(err.message)) {
+        setConfirmAction({ offer: a, typed: "" });
+      } else setError(err);
     } finally {
       setBusy(false);
     }
@@ -733,6 +789,8 @@ export function RunTab({ tab }: { tab: Tab }) {
           workflowId={data.workflowId}
           workflow={workflow}
           archivePath={archivePath}
+          checkedArchive={checkedArchive}
+          checkedWorkflow={checkedWorkflow}
           onArchivePathChange={(p) => {
             archivePathRef.current = p;
             setArchivePath(p);
@@ -776,6 +834,34 @@ export function RunTab({ tab }: { tab: Tab }) {
                 ))}
               </ul>
             </section>
+          )}
+          {!running && confirmAction && (
+            <form
+              className="wf-typed-confirm"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void act(record, confirmAction.offer, confirmAction.typed.trim());
+              }}
+            >
+              <label>
+                <span>
+                  Type <code className="mono">{record.target.database}</code> to confirm: {confirmAction.offer.label}
+                </span>
+                <input
+                  aria-label="Confirm target database name"
+                  className="mono"
+                  value={confirmAction.typed}
+                  placeholder={record.target.database}
+                  onChange={(e) => setConfirmAction({ ...confirmAction, typed: e.target.value })}
+                />
+              </label>
+              <button type="submit" disabled={busy || confirmAction.typed.trim() !== record.target.database}>
+                {confirmAction.offer.label}
+              </button>
+              <button type="button" onClick={() => setConfirmAction(null)}>
+                Cancel
+              </button>
+            </form>
           )}
           {!running && (record.actions.length > 0 || (isPaused && record.staging_db)) && (
             <div className="run-actions" role="group" aria-label="Actions">

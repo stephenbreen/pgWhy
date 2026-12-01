@@ -243,7 +243,9 @@ export const operationAction = (id: string, action: ActionKind) =>
 export const listRuns = (workflowId?: string) => invoke<RunRecord[]>("run_list", { workflowId: workflowId ?? null });
 export const getRun = (runId: string) => invoke<RunRecord>("run_get", { runId });
 export const reinventory = (runId: string) => invoke<RunRecord>("run_reinventory", { runId });
-export const runAction = (runId: string, action: ActionKind) => invoke<RunRecord>("run_action", { runId, action });
+/** `typedName` is the target database name, required for recovery actions on Staging and Production. */
+export const runAction = (runId: string, action: ActionKind, typedName?: string) =>
+  invoke<RunRecord>("run_action", { runId, action, typedName: typedName ?? null });
 
 export function onRunEvent(handler: (ev: RunEvent) => void): Promise<UnlistenFn> {
   return listen<RunEvent>("workflow-event", (e) => handler(e.payload));

@@ -437,3 +437,69 @@ async fn pg_dump_16_refuses_postgres_17() {
         .flatten()
         .all(|e| e.file_name() == "pgpass"));
 }
+
+/// The plain-SQL scanner must accept what pg_dump really writes (COPY and INSERT forms, data full
+/// of backslashes, quotes and dollar signs, a function body) and refuse a dump that would act on
+/// another database.
+#[tokio::test]
+async fn real_plain_dumps_pass_the_scanner_and_create_clean_is_refused() {
+    let Some((_reg, pg_dump, _)) = real_tools(16) else {
+        return;
+    };
+    let Some(pg) = harness::pg(16).await else {
+        return;
+    };
+    let psql_bin = psql_next_to(&pg_dump);
+    let admin = endpoint(pg.port, harness::PG_DB);
+    psql(&psql_bin, &admin, "CREATE DATABASE plain_src");
+    let src = endpoint(pg.port, "plain_src");
+    psql(
+        &psql_bin,
+        &src,
+        r#"CREATE TABLE public.t(id int primary key, v text);
+           INSERT INTO public.t VALUES
+             (1, E'C:\\dir\\'), (2, E'\\! not a command'), (3, 'it''s $$ here $tag$'),
+             (4, E'line one\n\\connect other\n\\.'), (5, E'tab\there'), (6, '-- not a comment; DROP DATABASE x'),
+             (7, NULL), (8, E'\\'), (9, '\N');
+           CREATE FUNCTION public.f() RETURNS text LANGUAGE plpgsql AS $body$
+             BEGIN RETURN 'a; b -- c \ d'; END $body$;
+           COMMENT ON TABLE public.t IS 'has '' a quote and a \ backslash';"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let dump = |name: &str, extra: &[&str]| -> PathBuf {
+        let out = dir.path().join(name);
+        let status = Command::new(&pg_dump.path)
+            .arg(format!("--dbname={}", src.conninfo()))
+            .arg("--format=plain")
+            .args(extra)
+            .arg(format!("--file={}", out.display()))
+            .env("PGPASSWORD", PG_PASSWORD)
+            .env("PGSSLMODE", "disable")
+            .status()
+            .expect("run pg_dump");
+        assert!(status.success(), "pg_dump {extra:?} failed");
+        out
+    };
+
+    for (name, extra) in [
+        ("copy.sql", &[][..]),
+        ("inserts.sql", &["--inserts"][..]),
+        (
+            "column_inserts.sql",
+            &["--column-inserts", "--no-owner"][..],
+        ),
+    ] {
+        let path = dump(name, extra);
+        let issue = scan_plain_sql(&path).unwrap();
+        assert!(issue.is_none(), "{name} was refused: {issue:?}");
+        assert!(matches!(
+            detect_archive_kind(&path),
+            Some(ArchiveKind::PlainSql)
+        ));
+    }
+
+    let path = dump("create_clean.sql", &["--create", "--clean"]);
+    let issue = scan_plain_sql(&path).unwrap();
+    assert!(issue.is_some(), "a --create --clean dump must be refused");
+    assert!(check_plain_sql_restorable(&path).is_err());
+}

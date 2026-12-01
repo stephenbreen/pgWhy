@@ -66,7 +66,14 @@ export type FileState = "unchanged" | "changed_on_disk" | "deleted_on_disk";
 export const libraryList = (query?: string) => invoke<LibrarySnapshot>("library_list", { query: query ?? null });
 export const libraryRescan = () => invoke<{ library: LibrarySnapshot }>("library_rescan");
 export const scriptRead = (id: string) => invoke<OpenedScript>("script_read", { id });
-export const scriptSave = (path: string, content: string) => invoke<OpenedScript>("script_save", { path, content });
+/** `createOnly` refuses to replace a script already at `path` (see `scriptExists`). */
+export const scriptSave = (path: string, content: string, createOnly?: boolean) =>
+  invoke<OpenedScript>("script_save", createOnly ? { path, content, createOnly: true } : { path, content });
+
+/** A create-only save refused because a script is already at that path. */
+export function scriptExists(e: unknown): boolean {
+  return (e as { data?: { code?: string } } | null)?.data?.code === "exists";
+}
 /** `expected` is the file as the tab last saw it; a file changed since is refused (see `changedOnDisk`). */
 export const scriptWrite = (id: string, content: string, expected?: FileFingerprint) =>
   invoke<ScriptInfo>("script_write", { id, content, expected: expected ?? null });

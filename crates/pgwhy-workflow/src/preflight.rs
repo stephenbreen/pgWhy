@@ -892,49 +892,70 @@ pub(crate) async fn run(
                             }
                         }
                         Some(pgwhy_pgtools::ArchiveKind::PlainSql) => {
-                            match pgwhy_pgtools::require_psql(&registry) {
-                                Ok(tool) => {
-                                    let size_bytes =
-                                        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                                    report.checks.push(PreflightCheck::ok(
-                                        "tools",
-                                        "PostgreSQL client tools",
-                                        format!(
-                                            "psql {} selected for plain .sql restore",
-                                            tool.version.raw
-                                        ),
-                                    ));
-                                    report.checks.push(PreflightCheck::ok(
-                                        "archive",
-                                        "Backup archive",
-                                        format!(
-                                            "{} (plain SQL, {})",
-                                            path.display(),
-                                            human(size_bytes)
-                                        ),
-                                    ));
-                                    external_archive = Some((
-                                        crate::history::BackupRecord {
-                                            path,
-                                            size_bytes,
-                                            dumped_by: None,
-                                            reusable: true,
-                                            reason: None,
-                                            cause: None,
-                                            toc_items: None,
-                                            from_run: None,
-                                        },
-                                        pgwhy_pgtools::ArchiveKind::PlainSql,
-                                    ));
-                                    psql_tool = Some(tool);
-                                }
-                                Err(e) => {
-                                    tools_found = false;
-                                    report.checks.push(PreflightCheck::from_error(
-                                        "tools",
-                                        "PostgreSQL client tools",
-                                        &e,
-                                    ));
+                            // The same scan runs again right before psql is started.
+                            let scan_path = path.clone();
+                            let scan = tokio::task::spawn_blocking(move || {
+                                pgwhy_pgtools::check_plain_sql_restorable(&scan_path)
+                            })
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(AppError::new(
+                                    ErrorKind::Internal,
+                                    format!("SQL backup scan failed: {e}"),
+                                ))
+                            });
+                            if let Err(e) = scan {
+                                tools_found = false;
+                                report.checks.push(PreflightCheck::from_error(
+                                    "archive",
+                                    "Backup archive",
+                                    &e,
+                                ));
+                            } else {
+                                match pgwhy_pgtools::require_psql(&registry) {
+                                    Ok(tool) => {
+                                        let size_bytes =
+                                            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                                        report.checks.push(PreflightCheck::ok(
+                                            "tools",
+                                            "PostgreSQL client tools",
+                                            format!(
+                                                "psql {} selected for plain .sql restore",
+                                                tool.version.raw
+                                            ),
+                                        ));
+                                        report.checks.push(PreflightCheck::ok(
+                                            "archive",
+                                            "Backup archive",
+                                            format!(
+                                                "{} (plain SQL, {})",
+                                                path.display(),
+                                                human(size_bytes)
+                                            ),
+                                        ));
+                                        external_archive = Some((
+                                            crate::history::BackupRecord {
+                                                path,
+                                                size_bytes,
+                                                dumped_by: None,
+                                                reusable: true,
+                                                reason: None,
+                                                cause: None,
+                                                toc_items: None,
+                                                from_run: None,
+                                            },
+                                            pgwhy_pgtools::ArchiveKind::PlainSql,
+                                        ));
+                                        psql_tool = Some(tool);
+                                    }
+                                    Err(e) => {
+                                        tools_found = false;
+                                        report.checks.push(PreflightCheck::from_error(
+                                            "tools",
+                                            "PostgreSQL client tools",
+                                            &e,
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -1670,6 +1691,31 @@ pub(crate) async fn run(
                             warnings.push(format!("{}: {w}", c.step_name));
                         }
                     }
+                    // Values are normally entered at confirmation time; once the caller has
+                    // supplied some, a required parameter still without a value is a failure.
+                    if !opts.params.is_empty() {
+                        let mut seen = std::collections::BTreeSet::new();
+                        for c in &compiled {
+                            for name in &c.referenced_params {
+                                let Some(decl) = wf.parameters.iter().find(|p| &p.name == name)
+                                else {
+                                    continue;
+                                };
+                                let has_value =
+                                    opts.params.get(name).is_some_and(|v| !v.is_empty())
+                                        || decl.default.as_deref().is_some_and(|d| !d.is_empty());
+                                if decl.required
+                                    && decl.kind != crate::pipeline::ParamType::Secret
+                                    && !has_value
+                                    && seen.insert(name.clone())
+                                {
+                                    problems.push(format!(
+                                        "required parameter \"{name}\" has no value"
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     if !problems.is_empty() {
                         report.checks.push(PreflightCheck::fail(
                             "script",
@@ -1980,6 +2026,15 @@ pub(crate) async fn run(
         ));
     }
 
+    if !wf.steps.is_empty() {
+        // A compile error here was already reported by check 12.
+        if let Ok((all, transforms)) =
+            crate::retry::pipeline_pins(wf, Some(&*deps.scripts as &dyn crate::real::ScriptSource))
+        {
+            plan.pipeline_pin = all;
+            plan.transforms_hash = transforms;
+        }
+    }
     let combined_hash = v2_script_hash.or_else(|| script.as_ref().map(|s| s.sha256.clone()));
     plan.fingerprint = wf.confirmation_fingerprint(combined_hash.as_deref());
     plan.remembered =

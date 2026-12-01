@@ -244,18 +244,21 @@ pub fn derive_actions(rec: &RunRecord, inv: Option<&Inventory>) -> Vec<ActionOff
         }
         out.push(complete);
 
+        // Staging already holds the transformed data (the transforms committed before the run
+        // paused), so re-running them there would duplicate inserts and double-hash masked
+        // columns. The retry re-restores a fresh staging database from the kept backup instead.
         let mut retry_transforms = gate(offer(
             ActionKind::Retry,
-            "Edit & retry transforms on staging",
+            "Edit & retry transforms (re-restore staging from the backup)",
             staging_name,
         ));
         retry_transforms.retry = Some(RetryOffer {
             from: StepId::PostRestore,
-            begins_at: StepId::PostRestore,
+            begins_at: StepId::CreateDatabase,
             reuses_backup: true,
-            reuses_work_db: true,
+            reuses_work_db: false,
         });
-        if let Some(reason) = work_db_problem(rec, inv) {
+        if let Some(reason) = backup_problem(rec) {
             retry_transforms = disable(retry_transforms, reason);
         }
         out.push(retry_transforms);
@@ -329,7 +332,7 @@ pub fn derive_actions(rec: &RunRecord, inv: Option<&Inventory>) -> Vec<ActionOff
     out
 }
 
-fn backup_problem(rec: &RunRecord) -> Option<String> {
+pub(crate) fn backup_problem(rec: &RunRecord) -> Option<String> {
     match &rec.backup {
         None => Some("this run has no backup to reuse".into()),
         Some(b) if !b.reusable => Some(format!(
@@ -360,6 +363,45 @@ fn work_db_problem(rec: &RunRecord, inv: Option<&Inventory>) -> Option<String> {
         Some(p) => Some(format!("{} no longer exists", p.name)),
         None => Some("the staging database is unknown".into()),
     }
+}
+
+/// Hashes of the workflow's enabled steps compiled in Template mode (parameter values never
+/// enter, linked scripts are inlined): `(all steps, transform steps only)`. The transform steps
+/// are those up to the last non-verify step, which is what runs before Verify; `None` when there
+/// are none.
+pub fn pipeline_pins(
+    wf: &crate::definition::RefreshWorkflow,
+    scripts: Option<&dyn crate::real::ScriptSource>,
+) -> AppResult<(Option<String>, Option<String>)> {
+    use sha2::{Digest, Sha256};
+    if wf.steps.is_empty() {
+        return Ok((None, None));
+    }
+    let compiled = crate::compiler::compile_steps(
+        &wf.steps,
+        &wf.parameters,
+        &crate::compiler::CompileMode::Template,
+        scripts,
+    )?;
+    let hash = |steps: &[crate::compiler::CompiledStep]| -> Option<String> {
+        if steps.is_empty() {
+            return None;
+        }
+        let mut h = Sha256::new();
+        for c in steps {
+            h.update(c.step_id.as_bytes());
+            h.update([0, c.no_transaction as u8, c.is_verify as u8, 0]);
+            h.update(c.sql.as_bytes());
+            h.update([0]);
+        }
+        Some(crate::definition::hex(h.finalize().as_slice()))
+    };
+    let end = compiled
+        .iter()
+        .rposition(|c| !c.is_verify)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    Ok((hash(&compiled), hash(&compiled[..end])))
 }
 
 /// Retry offers per the matrix: the natural resume point first, then "re-dump from scratch".

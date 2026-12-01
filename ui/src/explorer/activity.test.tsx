@@ -1,7 +1,7 @@
 import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../app/App";
 import { registerTab } from "../app/registry";
 import { useWorkspace } from "../app/workspace";
@@ -49,6 +49,7 @@ const sampleSnapshot = (): ActivitySnapshot => ({
       state_duration_secs: 45.0,
       query: "ALTER TABLE public.users ADD COLUMN bio text;",
       blocking_pids: [],
+      backend_start: "2026-01-01T00:00:00Z",
       is_self: false,
     },
     {
@@ -66,6 +67,7 @@ const sampleSnapshot = (): ActivitySnapshot => ({
       state_duration_secs: 18.4,
       query: "SELECT * FROM public.users WHERE id = 42;",
       blocking_pids: [101],
+      backend_start: "2026-01-01T00:00:00Z",
       is_self: false,
     },
     {
@@ -83,6 +85,7 @@ const sampleSnapshot = (): ActivitySnapshot => ({
       state_duration_secs: 120.0,
       query: "SELECT 1;",
       blocking_pids: [],
+      backend_start: "2026-01-01T00:00:00Z",
       is_self: false,
     },
     {
@@ -100,6 +103,7 @@ const sampleSnapshot = (): ActivitySnapshot => ({
       state_duration_secs: 0.01,
       query: "SELECT * FROM pg_stat_activity;",
       blocking_pids: [],
+      backend_start: "2026-01-01T00:00:00Z",
       is_self: true,
     },
   ],
@@ -201,9 +205,14 @@ describe("activity & locks monitor", () => {
     // Cancel the blocked query (PID 202)
     const cancelButtons = within(tree).getAllByRole("button", { name: "Cancel query" });
     await user.click(cancelButtons[1]);
+    const cancelDialog = await screen.findByRole("dialog", { name: "Confirm cancel query" });
+    expect(cancelDialog).toHaveTextContent("Production server:");
+    expect(calls.some((c) => c.cmd === "activity_cancel_backend")).toBe(false);
+    await user.click(within(cancelDialog).getByRole("button", { name: "Confirm cancel query" }));
     expect(calls.find((c) => c.cmd === "activity_cancel_backend")?.args).toEqual({
       connectionId: "c-prod",
       pid: 202,
+      backendStart: "2026-01-01T00:00:00Z",
     });
 
     // Terminate the root blocker (PID 101) requires confirmation and warns on Production
@@ -215,7 +224,62 @@ describe("activity & locks monitor", () => {
     expect(calls.find((c) => c.cmd === "activity_terminate_backend")?.args).toEqual({
       connectionId: "c-prod",
       pid: 101,
+      backendStart: "2026-01-01T00:00:00Z",
     });
+  });
+
+  it("warns when the session is one of pgWhy's own", async () => {
+    const user = userEvent.setup();
+    const snap = sampleSnapshot();
+    snap.sessions[0].application_name = "pgWhy restore";
+    mockIPC((cmd) => (cmd === "activity_snapshot" ? snap : null));
+    render(<App />);
+    act(() => openActivityTab("c-prod"));
+    await user.click(await screen.findByRole("button", { name: "Terminate PID 101" }));
+    const dialog = await screen.findByRole("dialog", { name: "Confirm terminate backend" });
+    expect(dialog).toHaveTextContent("This is a pgWhy session");
+  });
+
+  it("drops out-of-order snapshots and stops polling once the connection is lost", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      let n = 0;
+      const resolvers: ((v: ActivitySnapshot) => void)[] = [];
+      let mode: "ok" | "lost" = "ok";
+      mockIPC((cmd) => {
+        if (cmd !== "activity_snapshot") return null;
+        n++;
+        if (mode === "lost") throw { kind: "disconnected", class: "retriable", message: "connection lost" };
+        if (n === 1) return sampleSnapshot();
+        return new Promise<ActivitySnapshot>((res) => resolvers.push(res));
+      });
+      render(<App />);
+      act(() => openActivityTab("c-prod"));
+      await screen.findByRole("table", { name: "Active sessions" });
+      await user.selectOptions(screen.getByLabelText("Auto-refresh interval"), "2");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2100);
+      });
+      expect(n).toBe(2); // first timer request is now in flight
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6000);
+      });
+      expect(n).toBe(2); // ticks are skipped while a request is in flight
+      mode = "lost";
+      resolvers[0](sampleSnapshot());
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2100);
+      });
+      expect(await screen.findByText(/Auto-refresh has stopped/)).toBeInTheDocument();
+      const after = n;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10000);
+      });
+      expect(n).toBe(after);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders locks table and filters to waiting locks only", async () => {

@@ -84,6 +84,12 @@ export function EditorTab({ tab }: { tab: Tab }) {
   const dbInput = useRef<HTMLInputElement>(null);
   const [disk, setDisk] = useState<DiskState>(null);
   const [saveAs, setSaveAs] = useState<string | null>(null);
+  // a Save as that would replace a script already in the library asks first
+  // EXPLAIN ANALYZE with a transaction open really runs the statement inside it: ask first
+  const [analyzeAsk, setAnalyzeAsk] = useState(false);
+  const [replaceAsk, setReplaceAsk] = useState<string | null>(null);
+  // the library script this tab points at was deleted or renamed
+  const [gone, setGone] = useState(false);
   const [saveError, setSaveError] = useState<AppError | null>(null);
   const [metaCmds, setMetaCmds] = useState<scriptsIpc.MetaCommand[]>([]);
   const [resultsOpen, setResultsOpen] = useState(true);
@@ -308,7 +314,8 @@ export function EditorTab({ tab }: { tab: Tab }) {
   );
 
   const runExplain = useCallback(
-    async (analyze: boolean) => {
+    async (analyze: boolean, inTransactionOk = false) => {
+      setAnalyzeAsk(false);
       const s = useEditors.getState().tabs[tab.id];
       if (!s || s.running || starting.current) return;
       starting.current = true;
@@ -328,7 +335,7 @@ export function EditorTab({ tab }: { tab: Tab }) {
           tab.id,
           text,
           { from: charToByteOffset(text, fromChar), to: charToByteOffset(text, toChar) },
-          { analyze, buffers: analyze, rollback: analyze },
+          { analyze, buffers: analyze, rollback: analyze, inTransactionOk },
         );
         patch(tab.id, { running: false, explain: out, explainError: null, activePane: "plan" });
         useQueryHistory.getState().record({
@@ -344,6 +351,11 @@ export function EditorTab({ tab }: { tab: Tab }) {
         });
       } catch (e) {
         const err = toAppError(e);
+        if ((err.data as { code?: string } | undefined)?.code === "analyze_in_transaction") {
+          patch(tab.id, { running: false, explain: null, explainError: null, activePane: "plan" });
+          setAnalyzeAsk(true);
+          return;
+        }
         patch(tab.id, { running: false, explain: null, explainError: err, activePane: "plan" });
         useQueryHistory.getState().record({
           connectionId: data.connectionId,
@@ -364,7 +376,14 @@ export function EditorTab({ tab }: { tab: Tab }) {
     [tab.id, open, patch, data.connectionId, data.database],
   );
 
+  // Loading from History replaces the buffer: a dirty tab is asked first
+  const [pendingLoad, setPendingLoad] = useState<string | null>(null);
+  const requestLoadSql = (sql: string) => {
+    if (useEditors.getState().tabs[tab.id]?.dirty && currentText() !== sql) setPendingLoad(sql);
+    else loadSql(sql);
+  };
   const loadSql = (sql: string) => {
+    setPendingLoad(null);
     const view = editorHandle.current?.view;
     if (view) {
       view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: sql } });
@@ -377,16 +396,18 @@ export function EditorTab({ tab }: { tab: Tab }) {
   const diskCurrent = useRef<scriptsIpc.FileFingerprint | null>(null);
   const setData = (patchData: Partial<EditorTabData>) => updateTab(tab.id, { data: { ...data, ...patchData } });
 
-  const save = async (asPath?: string): Promise<boolean> => {
+  const save = async (asPath?: string, replace = false): Promise<boolean> => {
     setSaveError(null);
     const text = currentText();
     try {
       if (asPath) {
-        const opened = await scriptsIpc.scriptSave(asPath, text);
+        const opened = await scriptsIpc.scriptSave(asPath, text, !replace);
         useScriptLibrary.getState().bump();
         updateTab(tab.id, { title: opened.info.name, data: { ...data, scriptId: opened.info.id, filePath: opened.path, fingerprint: opened.file.fingerprint } });
         void scriptsIpc.recordRecent({ path: opened.path, library_id: opened.info.id, action: "save" });
         setSaveAs(null);
+        setReplaceAsk(null);
+        setGone(false);
       } else if (data.scriptId) {
         const info = await scriptsIpc.scriptWrite(data.scriptId, text, data.fingerprint);
         useScriptLibrary.getState().bump();
@@ -411,6 +432,10 @@ export function EditorTab({ tab }: { tab: Tab }) {
         // someone else wrote the file since this tab read it: ask, rather than replace their work
         diskCurrent.current = current;
         setDisk("changed");
+      } else if (asPath && scriptsIpc.scriptExists(e)) {
+        setReplaceAsk(asPath);
+      } else if (!asPath && data.scriptId && /unknown script/i.test(toAppError(e).message)) {
+        setGone(true);
       } else setSaveError(toAppError(e));
       return false;
     }
@@ -578,6 +603,36 @@ export function EditorTab({ tab }: { tab: Tab }) {
           />
         </span>
       </div>
+      {pendingLoad !== null && (
+        <div className="txn-ask" role="alert">
+          <span>Replace the text in this editor with the statement from History? Your unsaved edits will be lost.</span>
+          <button type="button" className="danger" onClick={() => loadSql(pendingLoad)}>Replace</button>
+          <button type="button" onClick={() => setPendingLoad(null)}>Keep my text</button>
+        </div>
+      )}
+      {analyzeAsk && (
+        <div className="txn-ask" role="alert">
+          <span>
+            A transaction is open on this tab. EXPLAIN ANALYZE will really run the statement inside it: its changes
+            stay in your transaction until you roll back, and side effects outside it (sequences, notifications, external calls) are not undone.
+          </span>
+          <button type="button" className="danger" onClick={() => void runExplain(true, true)}>Run ANALYZE in transaction</button>
+          <button type="button" onClick={() => setAnalyzeAsk(false)}>Cancel</button>
+        </div>
+      )}
+      {replaceAsk !== null && (
+        <div className="editor-banner" role="alert">
+          <span>Replace {replaceAsk}? A script is already saved there; workflows linked to it will run the new text.</span>
+          <button type="button" className="danger" onClick={() => void save(replaceAsk, true)}>Replace</button>
+          <button type="button" onClick={() => setReplaceAsk(null)}>Cancel</button>
+        </div>
+      )}
+      {gone && saveAs === null && (
+        <div className="editor-banner" role="alert">
+          <span>This script was deleted or renamed in the library, so it cannot be saved here.</span>
+          <button type="button" onClick={() => setSaveAs(tab.title.replace(/\s+/g, "_").toLowerCase())}>Save as…</button>
+        </div>
+      )}
       {saveAs !== null && (
         <form
           className="editor-banner"
@@ -684,7 +739,7 @@ export function EditorTab({ tab }: { tab: Tab }) {
               state={state}
               onSelectResult={(i) => patch(tab.id, { activeResult: i })}
               onSelectPane={(activePane) => patch(tab.id, { activePane })}
-              onLoadSql={loadSql}
+              onLoadSql={requestLoadSql}
               onOpenHistoryTab={(item) => openEditorTab(item.connectionId, item.database, { text: item.sql })}
             />
           </>

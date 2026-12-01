@@ -3,8 +3,8 @@
 // typed parameters, WYSIWYG step builder with live SQL preview & Convert to SQL,
 // starter templates, and shareable TOML import/export.
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { useWorkspace, type Tab } from "../app/workspace";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { requestCloseTab, setCloseGuard, useWorkspace, type Tab } from "../app/workspace";
 import { useConnections } from "../connection/store";
 import { TagPill } from "../connection/EnvTag";
 import { ErrorNote } from "../connection/ErrorNote";
@@ -17,7 +17,7 @@ import { EditScriptModal, NewScriptModal } from "../scripts/ScriptModals";
 import { useScriptLibrary } from "../scripts/store";
 import { useWorkflows } from "./store";
 import { useCatalogHints } from "./useCatalogHints";
-import { ParamsEditor } from "./ParamsEditor";
+import { ParamsEditor, renameParamRefs } from "./ParamsEditor";
 import { StepCard } from "./StepCard";
 
 export interface WorkflowEditorData {
@@ -76,6 +76,15 @@ export function WorkflowEditor({ tab }: { tab: Tab }) {
   const [error, setError] = useState<AppError | null>(null);
   const [excludeText, setExcludeText] = useState(() => (existing?.options.exclude_table_data ?? []).join("\n"));
   const [busy, setBusy] = useState(false);
+
+  // Dirty tracking: the form is clean while it equals what was loaded or last saved.
+  const snapshot = JSON.stringify({ wf, excludeText });
+  const snapRef = useRef(snapshot);
+  snapRef.current = snapshot;
+  const baselineRef = useRef(snapshot);
+  const [unsaved, setUnsaved] = useState<{ resolve: (a: "save" | "discard" | "cancel") => void } | null>(null);
+  const askingRef = useRef(false);
+  const saveRef = useRef<() => Promise<boolean>>(async () => false);
 
   // Import / Export TOML modal state
   const [importOpen, setImportOpen] = useState(false);
@@ -259,13 +268,14 @@ export function WorkflowEditor({ tab }: { tab: Tab }) {
   };
 
   const convertStepToSql = useCallback(
-    async (index: number, stepId: string) => {
+    async (stepId: string) => {
       setError(null);
       try {
         const converted = await w.workflowConvertStepToSql(wf, stepId);
         setWf((x) => ({
           ...x,
-          steps: (x.steps ?? []).map((s, i) => (i === index ? converted : s)),
+          // by id against the current state: steps may have moved or been edited while the backend ran
+          steps: (x.steps ?? []).map((s) => (s.id === stepId ? converted : s)),
         }));
       } catch (e) {
         setError(toAppError(e));
@@ -311,10 +321,10 @@ export function WorkflowEditor({ tab }: { tab: Tab }) {
     }
   };
 
-  const onSubmit = async (ev: FormEvent) => {
-    ev.preventDefault();
+  const doSave = async (): Promise<boolean> => {
     setBusy(true);
     setError(null);
+    const savedSnap = snapRef.current;
     try {
       const sanitizedParams = params.map((p) => (p.kind === "secret" ? { ...p, default: null } : p));
       const isV2 =
@@ -341,19 +351,45 @@ export function WorkflowEditor({ tab }: { tab: Tab }) {
 
       const saved = await w.workflowSave(payload);
       upsert(saved);
-      closeTab(tab.id);
+      baselineRef.current = savedSnap;
+      return true;
     } catch (e) {
       setError(toAppError(e));
+      return false;
     } finally {
       setBusy(false);
     }
   };
+  saveRef.current = doSave;
+
+  const onSubmit = async (ev: FormEvent) => {
+    ev.preventDefault();
+    const ok = await doSave();
+    // anything typed while the save was in flight is not saved: stay open rather than drop it
+    if (ok && snapRef.current === baselineRef.current) closeTab(tab.id);
+  };
+
+  // Closing with unsaved edits asks first (tab close, Cancel, close-all, quit).
+  useEffect(() => {
+    setCloseGuard(tab.id, async () => {
+      if (snapRef.current === baselineRef.current) return true;
+      if (askingRef.current) return false;
+      askingRef.current = true;
+      const answer = await new Promise<"save" | "discard" | "cancel">((resolve) => setUnsaved({ resolve }));
+      askingRef.current = false;
+      setUnsaved(null);
+      if (answer === "discard") return true;
+      if (answer === "save") return saveRef.current();
+      return false;
+    });
+    return () => setCloseGuard(tab.id, null);
+  }, [tab.id]);
 
   const saveDisabled = busy || (steps.length === 0 && !!check && !check.ok) || hasStepProblems;
 
   return (
     <>
-      <form className="form-page wf-editor" aria-label="Workflow" onSubmit={onSubmit}>
+      <form className="form-page wf-editor" aria-label="Workflow" aria-busy={busy} onSubmit={onSubmit}>
       <div className="wf-editor-header">
         <h2>{existing ? `Edit ${existing.name}` : "New workflow"}</h2>
         <div className="wf-editor-tools">
@@ -657,6 +693,8 @@ export function WorkflowEditor({ tab }: { tab: Tab }) {
         <legend>Parameters ({params.length})</legend>
         <ParamsEditor
           params={params}
+          steps={steps}
+          onRenameRefs={(from, to) => setWf((x) => ({ ...x, steps: renameParamRefs(x.steps ?? [], from, to) }))}
           onChange={(nextParams) =>
             setWf((x) => ({
               ...x,
@@ -713,7 +751,7 @@ export function WorkflowEditor({ tab }: { tab: Tab }) {
                 onMove={(delta) => moveStep(idx, delta)}
                 onDuplicate={() => duplicateStep(idx)}
                 onRemove={() => removeStep(idx)}
-                onConvertToSql={step.kind !== "sql" ? () => convertStepToSql(idx, step.id) : undefined}
+                onConvertToSql={step.kind !== "sql" && step.kind !== "verify" ? () => convertStepToSql(step.id) : undefined}
                 onRequestPreview={() => setPreviewTick((t) => t + 1)}
                 onOpenScript={(scriptId) => {
                   setError(null);
@@ -900,6 +938,15 @@ export function WorkflowEditor({ tab }: { tab: Tab }) {
 
       {error && <ErrorNote error={error} />}
 
+      {unsaved && (
+        <div className="txn-ask" role="alert">
+          <span>This workflow has unsaved changes.</span>
+          <button type="button" onClick={() => unsaved.resolve("save")}>Save</button>
+          <button type="button" onClick={() => unsaved.resolve("discard")}>Discard</button>
+          <button type="button" onClick={() => unsaved.resolve("cancel")}>Cancel</button>
+        </div>
+      )}
+
       <div className="actions">
         {existing && (
           <DeleteWorkflowButton
@@ -920,7 +967,7 @@ export function WorkflowEditor({ tab }: { tab: Tab }) {
           />
         )}
         <span className="spacer" />
-        <button type="button" onClick={() => closeTab(tab.id)}>
+        <button type="button" onClick={() => void requestCloseTab(tab.id)}>
           Cancel
         </button>
         <button type="submit" className="primary" disabled={saveDisabled}>
@@ -1038,10 +1085,17 @@ export function WorkflowEditor({ tab }: { tab: Tab }) {
 
 function DeleteWorkflowButton({ busy, onDelete }: { busy: boolean; onDelete: () => Promise<void> }) {
   const [confirm, setConfirm] = useState(false);
+  // the confirm button appears under the first click: a short arm delay stops a double-click deleting
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!confirm) return setArmed(false);
+    const t = setTimeout(() => setArmed(true), 700);
+    return () => clearTimeout(t);
+  }, [confirm]);
   if (confirm) {
     return (
       <>
-        <button type="button" className="danger" disabled={busy} onClick={() => void onDelete()}>
+        <button type="button" className="danger" disabled={busy || !armed} onClick={() => void onDelete()}>
           Confirm delete
         </button>
         <button type="button" disabled={busy} onClick={() => setConfirm(false)}>

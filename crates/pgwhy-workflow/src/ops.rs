@@ -93,6 +93,15 @@ pub struct RunPlan {
     pub script: Option<ScriptRecord>,
     /// Compiled v2 transform + verify steps (held in memory only; may hold substituted secrets).
     pub pipeline: Vec<CompiledPipelineStep>,
+    /// Secret parameter values substituted into `pipeline` (memory only, Debug-masked). Every
+    /// error or output line a pipeline step produces is passed through [`redact_secrets`] with
+    /// these before it is recorded or emitted.
+    pub secret_values: Vec<pgwhy_core::secret::Secret>,
+    /// Hash of every enabled step's Template-mode compiled SQL (linked scripts inlined),
+    /// recorded by preflight. `Engine::start` recompiles and refuses if it changed.
+    pub pipeline_pin: Option<String>,
+    /// Hash of just the transform steps (see [`crate::retry::pipeline_pins`]).
+    pub transforms_hash: Option<String>,
     /// Pause after Verify so the user can inspect staging before swapping or dropping.
     pub pause_before_swap: bool,
     /// In-place dry run: execute transforms + verify in one transaction and unconditionally ROLLBACK.
@@ -112,6 +121,85 @@ pub struct RunPlan {
     pub warnings: Vec<String>,
     pub fingerprint: String,
     pub remembered: bool,
+}
+
+/// What replaces a secret value in recorded text.
+pub const REDACTED: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
+
+/// Replace every occurrence of each secret in `text` (as typed, and as it appears in a SQL
+/// literal, with quotes or backslashes doubled) with [`REDACTED`].
+///
+/// Rule for short secrets: a value of four or more characters is masked wherever it occurs; a
+/// shorter one would mangle ordinary words ("a", "12"), so it is masked only where it stands
+/// alone, with no letter, digit or underscore on either side. Empty values are ignored.
+pub fn redact_secrets(text: &str, secrets: &[pgwhy_core::secret::Secret]) -> String {
+    let mut out = text.to_string();
+    for s in secrets {
+        let raw = s.expose();
+        if raw.is_empty() {
+            continue;
+        }
+        let mut forms = vec![raw.to_string()];
+        let doubled_quote = raw.replace('\'', "''");
+        let doubled_backslash = raw.replace('\\', "\\\\");
+        let both = doubled_backslash.replace('\'', "''");
+        for f in [doubled_quote, doubled_backslash, both] {
+            if !forms.contains(&f) {
+                forms.push(f);
+            }
+        }
+        // Longest first so a form containing another is masked whole.
+        forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+        for f in forms {
+            out = if raw.chars().count() >= 4 {
+                out.replace(&f, REDACTED)
+            } else {
+                replace_standalone(&out, &f)
+            };
+        }
+    }
+    out
+}
+
+fn replace_standalone(text: &str, needle: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (i, _) in text.match_indices(needle) {
+        let before = text[..i].chars().next_back();
+        let after = text[i + needle.len()..].chars().next();
+        if i >= last && !before.is_some_and(word) && !after.is_some_and(word) {
+            out.push_str(&text[last..i]);
+            out.push_str(REDACTED);
+            last = i + needle.len();
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// [`redact_secrets`] over every text field of an error, including its structured data.
+pub fn redact_error(mut e: AppError, secrets: &[pgwhy_core::secret::Secret]) -> AppError {
+    if secrets.is_empty() {
+        return e;
+    }
+    e.message = redact_secrets(&e.message, secrets);
+    e.hint = e.hint.map(|h| redact_secrets(&h, secrets));
+    e.detail = e.detail.map(|d| redact_secrets(&d, secrets));
+    if let Some(mut data) = e.data.take() {
+        redact_json(&mut data, secrets);
+        e.data = Some(data);
+    }
+    e
+}
+
+fn redact_json(v: &mut serde_json::Value, secrets: &[pgwhy_core::secret::Secret]) {
+    match v {
+        serde_json::Value::String(s) => *s = redact_secrets(s, secrets),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| redact_json(x, secrets)),
+        serde_json::Value::Object(o) => o.values_mut().for_each(|x| redact_json(x, secrets)),
+        _ => {}
+    }
 }
 
 impl RunPlan {
@@ -147,6 +235,9 @@ impl RunPlan {
             locale: None,
             script: None,
             pipeline: Vec::new(),
+            secret_values: Vec::new(),
+            pipeline_pin: None,
+            transforms_hash: None,
             pause_before_swap,
             dry_run: false,
             pre_run_backup,
@@ -607,4 +698,38 @@ pub fn object_in_use_error(db: &str) -> AppError {
         format!("database \"{db}\" is being accessed by other users"),
     )
     .with_data(serde_json::json!({ "sqlstate": SQLSTATE_OBJECT_IN_USE }))
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+    use pgwhy_core::secret::Secret;
+
+    #[test]
+    fn secrets_are_masked_in_every_form_they_can_appear() {
+        let s = [Secret::new("s3cr'et\\x")];
+        let t = redact_secrets("bad: s3cr'et\\x / s3cr''et\\x / s3cr''et\\\\x", &s);
+        assert!(!t.contains("s3cr"), "{t}");
+        assert_eq!(t.matches(REDACTED).count(), 3);
+    }
+
+    #[test]
+    fn short_secrets_are_masked_only_where_they_stand_alone() {
+        let s = [Secret::new("ab")];
+        assert_eq!(
+            redact_secrets("table abc, key (ab) and 'ab'", &s),
+            format!("table abc, key ({REDACTED}) and '{REDACTED}'")
+        );
+        assert_eq!(redact_secrets("anything", &[Secret::new("")]), "anything");
+    }
+
+    #[test]
+    fn errors_are_masked_in_message_detail_and_data() {
+        let e = AppError::new(ErrorKind::ToolFailed, "failed on hunter22x")
+            .with_detail("DETAIL: Key (pw)=(hunter22x) exists")
+            .with_data(serde_json::json!({ "output_tail": ["hunter22x"] }));
+        let e = redact_error(e, &[Secret::new("hunter22x")]);
+        let all = serde_json::to_string(&e).unwrap();
+        assert!(!all.contains("hunter22x"), "{all}");
+    }
 }

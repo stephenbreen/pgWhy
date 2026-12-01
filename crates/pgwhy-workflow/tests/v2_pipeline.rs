@@ -39,15 +39,20 @@ async fn pause_before_swap_leaves_staging_for_inspection_then_completes_swap() {
         rec.headline
     );
 
-    // State-aware actions: CompleteSwap, Retry(PostRestore), DropStaging — all enabled.
+    // State-aware actions: CompleteSwap, Retry, DropStaging — all enabled. The retry re-restores
+    // from the kept backup: the paused staging already has the transforms committed.
     let complete = rec
         .action(ActionKind::CompleteSwap)
         .expect("CompleteSwap offered");
     assert!(complete.enabled, "{complete:?}");
     let retry = rec.action(ActionKind::Retry).expect("Retry offered");
     assert!(retry.enabled, "{retry:?}");
-    assert_eq!(retry.retry.as_ref().unwrap().begins_at, StepId::PostRestore);
-    assert!(retry.retry.as_ref().unwrap().reuses_work_db);
+    assert_eq!(
+        retry.retry.as_ref().unwrap().begins_at,
+        StepId::CreateDatabase
+    );
+    assert!(retry.retry.as_ref().unwrap().reuses_backup);
+    assert!(!retry.retry.as_ref().unwrap().reuses_work_db);
     let drop_st = rec
         .action(ActionKind::DropStaging)
         .expect("DropStaging offered");

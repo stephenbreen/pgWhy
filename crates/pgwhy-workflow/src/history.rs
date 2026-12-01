@@ -551,6 +551,12 @@ pub struct RunRecord {
     /// Per-step execution summaries for Workflows v2 pipelines (secrets always redacted).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pipeline_steps: Vec<PipelineStepResult>,
+    /// Hash of the compiled transform steps (template form, so independent of parameter values)
+    /// that ran, or were about to run, against the work database. A retry that skips the
+    /// transforms and reuses that database is only allowed while the workflow's transform steps
+    /// still hash the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transforms_hash: Option<String>,
 }
 
 impl RunRecord {

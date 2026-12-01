@@ -13,6 +13,32 @@ function normalizeNewPath(raw: string): string {
   return /\.(sql|txt|md)$/i.test(trimmed) ? trimmed : `${trimmed}.sql`;
 }
 
+/** Close handling for a modal with typed text: a backdrop click is ignored while dirty, and
+ * Cancel asks before discarding. */
+function useGuardedClose(dirty: boolean, onClose: () => void) {
+  const [confirming, setConfirming] = useState(false);
+  return {
+    confirming,
+    backdrop: () => {
+      if (!dirty) onClose();
+    },
+    cancel: () => (dirty ? setConfirming(true) : onClose()),
+    keep: () => setConfirming(false),
+    discard: onClose,
+  };
+}
+
+function DiscardAsk({ close }: { close: ReturnType<typeof useGuardedClose> }) {
+  if (!close.confirming) return null;
+  return (
+    <div className="txn-ask" role="alert">
+      <span>Discard what you typed?</span>
+      <button type="button" onClick={close.discard}>Discard</button>
+      <button type="button" onClick={close.keep}>Keep editing</button>
+    </div>
+  );
+}
+
 export function NewScriptModal({
   folders,
   defaultFolder = "",
@@ -28,11 +54,13 @@ export function NewScriptModal({
   onCreated: (opened: ipc.OpenedScript) => void;
   onClose: () => void;
 }) {
-  const [path, setPath] = useState(() => (defaultFolder ? `${defaultFolder}/` : ""));
+  const initialPath = defaultFolder ? `${defaultFolder}/` : "";
+  const [path, setPath] = useState(initialPath);
   const [content, setContent] = useState(initialContent);
   const [metaCmds, setMetaCmds] = useState<ipc.MetaCommand[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<AppError | null>(null);
+  const close = useGuardedClose(path !== initialPath || content !== initialContent, onClose);
 
   useEffect(() => {
     const isSql = sqlOnly || !/\.(txt|md)$/i.test(path.trim());
@@ -68,18 +96,20 @@ export function NewScriptModal({
     setBusy(true);
     setError(null);
     try {
-      const opened = await ipc.scriptSave(target, content);
+      const opened = await ipc.scriptSave(target, content, true);
       useScriptLibrary.getState().bump();
       onCreated(opened);
     } catch (err) {
-      setError(toAppError(err));
+      // workflows link to scripts by id, so replacing one changes what they run: never silently
+      if (ipc.scriptExists(err)) setError({ kind: "refused", class: "fix_then_retry", message: `A script already exists at ${target}. Choose another name.` });
+      else setError(toAppError(err));
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="modal-backdrop" role="presentation" onClick={onClose}>
+    <div className="modal-backdrop" role="presentation" onClick={close.backdrop}>
       <form
         className="modal script-modal"
         role="dialog"
@@ -136,8 +166,9 @@ export function NewScriptModal({
           </div>
         )}
         {error && <ErrorNote error={error} compact />}
+        <DiscardAsk close={close} />
         <div className="modal-actions">
-          <button type="button" onClick={onClose} disabled={busy}>
+          <button type="button" onClick={close.cancel} disabled={busy}>
             Cancel
           </button>
           <button type="submit" className="primary" disabled={busy || !path.trim()}>
@@ -164,6 +195,9 @@ export function EditScriptModal({
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<AppError | null>(null);
+  const [changed, setChanged] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
+  const close = useGuardedClose(!!opened && content !== opened.file.content, onClose);
 
   useEffect(() => {
     let cancelled = false;
@@ -174,6 +208,8 @@ export function EditScriptModal({
         if (!cancelled) {
           setOpened(res);
           setContent(res.file.content);
+          setChanged(false);
+          setError(null);
         }
       })
       .catch((err) => {
@@ -185,7 +221,7 @@ export function EditScriptModal({
     return () => {
       cancelled = true;
     };
-  }, [scriptId]);
+  }, [scriptId, reloadKey]);
 
   useEffect(() => {
     if (!content.trim()) {
@@ -214,18 +250,20 @@ export function EditScriptModal({
     setBusy(true);
     setError(null);
     try {
-      const info = await ipc.scriptWrite(scriptId, content);
+      if (!opened) return; // nothing loaded: writing now would replace the script with an empty string
+      const info = await ipc.scriptWrite(scriptId, content, opened.file.fingerprint);
       useScriptLibrary.getState().bump();
       onSaved(info);
     } catch (err) {
-      setError(toAppError(err));
+      if (ipc.changedOnDisk(err)) setChanged(true);
+      else setError(toAppError(err));
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="modal-backdrop" role="presentation" onClick={onClose}>
+    <div className="modal-backdrop" role="presentation" onClick={close.backdrop}>
       <form
         className="modal script-modal"
         role="dialog"
@@ -237,7 +275,7 @@ export function EditScriptModal({
         <h2>Edit {opened?.info.path ?? "script"}</h2>
         {loading ? (
           <p className="muted">Loading script…</p>
-        ) : (
+        ) : !opened ? null : (
           <label>
             SQL content
             <textarea
@@ -256,12 +294,19 @@ export function EditScriptModal({
             {metaCmds.map((m) => `${m.command} (line ${m.line})`).join(", ")}. Workflows cannot attach scripts with psql meta-commands.
           </div>
         )}
+        {changed && (
+          <div className="warn-note" role="alert">
+            This script changed on disk since you opened it, so your edit was not saved.{" "}
+            <button type="button" onClick={() => setReloadKey((k) => k + 1)}>Reload (discards my edits)</button>
+          </div>
+        )}
         {error && <ErrorNote error={error} compact />}
+        <DiscardAsk close={close} />
         <div className="modal-actions">
-          <button type="button" onClick={onClose} disabled={busy}>
+          <button type="button" onClick={close.cancel} disabled={busy}>
             Cancel
           </button>
-          <button type="submit" className="primary" disabled={busy || loading}>
+          <button type="submit" className="primary" disabled={busy || loading || !opened}>
             Save script
           </button>
         </div>

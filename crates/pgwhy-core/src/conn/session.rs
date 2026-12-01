@@ -192,6 +192,13 @@ impl PgConn {
         self.cancel_tls.clone()
     }
 
+    /// Ask the server to cancel whatever this connection is running, over the same TLS policy the
+    /// session used (a TLS-only server rejects an unencrypted cancel request). For callers that
+    /// drive the client directly; the editor's executor goes through `query::CancelHandle`.
+    pub async fn request_cancel(&self) -> Result<(), tokio_postgres::Error> {
+        self.cancel.cancel_query(self.cancel_tls.clone()).await
+    }
+
     /// Take the notice stream (one consumer: the executor or the editor tab).
     pub fn take_notices(&self) -> Option<mpsc::UnboundedReceiver<Notice>> {
         self.notices.lock().unwrap().take()

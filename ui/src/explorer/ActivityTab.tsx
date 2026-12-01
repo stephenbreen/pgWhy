@@ -1,7 +1,7 @@
 // Live Activity & Locks Monitor tab: pg_stat_activity sessions, pg_blocking_pids blocking
 // tree, pg_locks table, auto-refresh, and one-click Cancel / Terminate backend PID.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWorkspace, type Tab } from "../app/workspace";
 import { TagPill } from "../connection/EnvTag";
 import { ErrorNote } from "../connection/ErrorNote";
@@ -102,6 +102,17 @@ function buildBlockingForest(sessions: act.SessionInfo[]): BlockingNode[] {
     .filter((n): n is BlockingNode => n !== null);
 }
 
+/** A session whose application_name starts with pgWhy is one of this app's own: a running restore or
+ * an open editor transaction would be killed. */
+function OwnSessionWarning({ session }: { session: act.SessionInfo }) {
+  if (!session.application_name.startsWith("pgWhy")) return null;
+  return (
+    <div className="warn-note" role="alert">
+      <strong>This is a pgWhy session</strong> ({session.application_name}). Stopping it can abort a running restore or roll back an open editor transaction.
+    </div>
+  );
+}
+
 function BlockingTreeNode({
   node,
   isRoot,
@@ -189,20 +200,44 @@ export function ActivityTab({ tab }: { tab: Tab }) {
   const [selectedPid, setSelectedPid] = useState<number | null>(null);
   const [busyPid, setBusyPid] = useState<number | null>(null);
   const [confirmTerminate, setConfirmTerminate] = useState<act.SessionInfo | null>(null);
+  const [confirmCancel, setConfirmCancel] = useState<act.SessionInfo | null>(null);
+  // polling stops (with this reason shown) once the connection is gone, instead of retrying forever
+  const [stopped, setStopped] = useState<string | null>(null);
+  const isActiveTab = useWorkspace((s) => s.activeTabId === tab.id);
+  const connectionsLoaded = useConnections((s) => s.loaded);
+  const [pageVisible, setPageVisible] = useState(() => document.visibilityState !== "hidden");
+  const seqRef = useRef(0);
+  const inFlight = useRef(false);
 
   const dbFilter = allDbs ? null : (data.database ?? null);
 
-  const refresh = useCallback(async () => {
-    setError(null);
-    try {
-      const snap = await act.activitySnapshot(data.connectionId, dbFilter);
-      setSnapshot(snap);
-    } catch (e) {
-      setError(toAppError(e));
-    } finally {
-      setLoading(false);
-    }
-  }, [data.connectionId, dbFilter]);
+  // A request is skipped by the timer while another is in flight, and an answer that is no longer the
+  // newest request (slow response, or the database scope changed meanwhile) is dropped.
+  const refresh = useCallback(
+    async (fromTimer = false) => {
+      if (fromTimer && inFlight.current) return;
+      const seq = ++seqRef.current;
+      inFlight.current = true;
+      try {
+        const snap = await act.activitySnapshot(data.connectionId, dbFilter);
+        if (seq !== seqRef.current) return;
+        setSnapshot(snap);
+        setError(null);
+        setStopped(null);
+      } catch (e) {
+        if (seq !== seqRef.current) return;
+        const err = toAppError(e);
+        setError(err);
+        if (err.kind === "disconnected") setStopped("The connection was lost. Auto-refresh has stopped.");
+      } finally {
+        if (seq === seqRef.current) {
+          inFlight.current = false;
+          setLoading(false);
+        }
+      }
+    },
+    [data.connectionId, dbFilter],
+  );
 
   useEffect(() => {
     setLoading(true);
@@ -210,22 +245,45 @@ export function ActivityTab({ tab }: { tab: Tab }) {
   }, [refresh]);
 
   useEffect(() => {
-    if (refreshSec <= 0) return;
+    const onVis = () => setPageVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+
+  // the connection was removed from the list while this tab was open
+  useEffect(() => {
+    if (connectionsLoaded && !entry) setStopped("This connection was removed. Auto-refresh has stopped.");
+  }, [connectionsLoaded, entry]);
+
+  // poll only while this tab is the visible one, and not once stopped
+  const polling = refreshSec > 0 && isActiveTab && pageVisible && !stopped;
+  useEffect(() => {
+    if (!polling) return;
     const id = setInterval(() => {
-      void refresh();
+      void refresh(true);
     }, refreshSec * 1000);
     return () => clearInterval(id);
-  }, [refreshSec, refresh]);
+  }, [polling, refreshSec, refresh]);
+
+  // catch up when the tab comes back into view
+  const wasPolling = useRef(false);
+  useEffect(() => {
+    if (polling && !wasPolling.current) void refresh(true);
+    wasPolling.current = polling;
+  }, [polling, refresh]);
 
   const handleCancel = async (s: act.SessionInfo) => {
     setBusyPid(s.pid);
     setError(null);
     setNotice(null);
     try {
-      const sent = await act.cancelBackend(data.connectionId, s.pid);
+      const sent = await act.cancelBackend(data.connectionId, s.pid, s.backend_start);
+      setConfirmCancel(null);
       setNotice(sent ? `Cancel signal sent to PID ${s.pid}.` : `Could not cancel PID ${s.pid} (already finished or insufficient privileges).`);
       await refresh();
     } catch (e) {
+      setConfirmCancel(null);
+      setConfirmTerminate(null);
       setError(toAppError(e));
     } finally {
       setBusyPid(null);
@@ -237,11 +295,13 @@ export function ActivityTab({ tab }: { tab: Tab }) {
     setError(null);
     setNotice(null);
     try {
-      const sent = await act.terminateBackend(data.connectionId, s.pid);
+      const sent = await act.terminateBackend(data.connectionId, s.pid, s.backend_start);
       setConfirmTerminate(null);
       setNotice(sent ? `Terminated backend PID ${s.pid}.` : `Could not terminate PID ${s.pid} (already exited or insufficient privileges).`);
       await refresh();
     } catch (e) {
+      setConfirmCancel(null);
+      setConfirmTerminate(null);
       setError(toAppError(e));
     } finally {
       setBusyPid(null);
@@ -306,7 +366,7 @@ export function ActivityTab({ tab }: { tab: Tab }) {
           {snapshot?.server_version && <span className="muted">PG {snapshot.server_version}</span>}
         </div>
         <div className="activity-controls">
-          <button type="button" onClick={() => void refresh()} disabled={loading}>
+          <button type="button" onClick={() => void refresh()} disabled={loading && !stopped}>
             Refresh
           </button>
           <label className="act-interval">
@@ -406,6 +466,12 @@ export function ActivityTab({ tab }: { tab: Tab }) {
           {notice}
         </div>
       )}
+      {stopped && (
+        <div className="warn-note" role="alert">
+          {stopped}{" "}
+          {entry && <button type="button" onClick={() => void refresh()}>Retry now</button>}
+        </div>
+      )}
       {error && <ErrorNote error={error} />}
 
       <div className="activity-body">
@@ -472,7 +538,7 @@ export function ActivityTab({ tab }: { tab: Tab }) {
                             type="button"
                             aria-label={`Cancel PID ${s.pid}`}
                             disabled={busyPid === s.pid || s.state === "idle"}
-                            onClick={() => void handleCancel(s)}
+                            onClick={() => setConfirmCancel(s)}
                           >
                             Cancel
                           </button>
@@ -507,7 +573,7 @@ export function ActivityTab({ tab }: { tab: Tab }) {
                   isRoot
                   busyPid={busyPid}
                   onSelect={(s) => setSelectedPid(s.pid)}
-                  onCancel={(s) => void handleCancel(s)}
+                  onCancel={(s) => setConfirmCancel(s)}
                   onAskTerminate={(s) => setConfirmTerminate(s)}
                 />
               ))}
@@ -588,6 +654,45 @@ export function ActivityTab({ tab }: { tab: Tab }) {
         </section>
       )}
 
+      {confirmCancel && (
+        <div className="modal-backdrop" role="presentation" onClick={() => setConfirmCancel(null)}>
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm cancel query"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2>Cancel the query on PID {confirmCancel.pid}?</h2>
+            <p>
+              This calls <code className="mono">pg_cancel_backend({confirmCancel.pid})</code> on{" "}
+              <b>{entry?.name ?? data.connectionId}</b> ({confirmCancel.username}@{confirmCancel.database || "server"}). The running statement is
+              interrupted; the session stays connected.
+            </p>
+            {isRestricted && (
+              <div className="warn-note" role="alert">
+                <strong>{entry?.env_tag === "production" ? "Production" : "Staging"} server:</strong> cancelling a query immediately aborts in-flight client work.
+              </div>
+            )}
+            <OwnSessionWarning session={confirmCancel} />
+            {confirmCancel.query && <pre className="mono restore-log">{confirmCancel.query}</pre>}
+            <div className="modal-actions">
+              <button type="button" onClick={() => setConfirmCancel(null)} disabled={busyPid === confirmCancel.pid}>
+                Keep running
+              </button>
+              <button
+                type="button"
+                className="danger"
+                disabled={busyPid === confirmCancel.pid}
+                onClick={() => void handleCancel(confirmCancel)}
+              >
+                Confirm cancel query
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {confirmTerminate && (
         <div className="modal-backdrop" role="presentation" onClick={() => setConfirmTerminate(null)}>
           <div
@@ -607,6 +712,7 @@ export function ActivityTab({ tab }: { tab: Tab }) {
                 <strong>{entry?.env_tag === "production" ? "Production" : "Staging"} server:</strong> terminating a backend immediately aborts in-flight client work.
               </div>
             )}
+            <OwnSessionWarning session={confirmTerminate} />
             {confirmTerminate.query && (
               <pre className="mono restore-log">{confirmTerminate.query}</pre>
             )}

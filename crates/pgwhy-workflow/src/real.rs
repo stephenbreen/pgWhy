@@ -647,6 +647,7 @@ impl RefreshOps for RealOps {
                 .await?;
             let mut lines: VecDeque<String> = VecDeque::new();
             let push_line = |lines: &mut VecDeque<String>, line: String| {
+                let line = crate::ops::redact_secrets(&line, &plan.secret_values);
                 ctx.output(line.clone());
                 lines.push_back(line);
                 while lines.len() > TAIL {
@@ -704,11 +705,16 @@ impl RefreshOps for RealOps {
                         let res = tokio::select! {
                             r = fut => r,
                             _ = ctx.cancel.cancelled() => {
-                                let _ = conn.cancel_token().cancel_query(tokio_postgres::NoTls).await;
-                                run_err = Some(AppError::new(
+                                let warn = send_cancel(&conn).await;
+                                let mut e = AppError::new(
                                     ErrorKind::Cancelled,
                                     format!("step \"{}\" was cancelled", step.step_name),
-                                ));
+                                );
+                                if let Some(w) = warn {
+                                    push_line(&mut lines, w.clone());
+                                    e = e.with_detail(w);
+                                }
+                                run_err = Some(e);
                                 break;
                             }
                         };
@@ -824,7 +830,10 @@ impl RefreshOps for RealOps {
                         serde_json::json!(any_mutated_outside_txn),
                     );
                 }
-                return Err(err.with_data(data));
+                return Err(crate::ops::redact_error(
+                    err.with_data(data),
+                    &plan.secret_values,
+                ));
             }
             Ok(PipelineRunDone {
                 results,
@@ -866,17 +875,23 @@ impl RefreshOps for RealOps {
                 };
                 match eval_verify_step(&conn, step, assertion, sql, preview_sql, ctx).await {
                     Ok(r) => {
-                        let line = format!(
-                            "verify \"{}\": {}",
-                            step.step_name,
-                            r.summary.as_deref().unwrap_or("ok")
+                        let line = crate::ops::redact_secrets(
+                            &format!(
+                                "verify \"{}\": {}",
+                                step.step_name,
+                                r.summary.as_deref().unwrap_or("ok")
+                            ),
+                            &plan.secret_values,
                         );
                         ctx.output(line.clone());
                         lines.push_back(line);
                         results.push(r);
                     }
                     Err(e) => {
-                        let line = format!("verify \"{}\" failed: {}", step.step_name, e.message);
+                        let line = crate::ops::redact_secrets(
+                            &format!("verify \"{}\" failed: {}", step.step_name, e.message),
+                            &plan.secret_values,
+                        );
                         ctx.output(line.clone());
                         lines.push_back(line);
                         results.push(crate::history::PipelineStepResult {
@@ -901,7 +916,10 @@ impl RefreshOps for RealOps {
                     obj.insert("output_tail".into(), serde_json::json!(output_tail));
                     obj.insert("pipeline_steps".into(), serde_json::json!(results));
                 }
-                return Err(err.with_data(data));
+                return Err(crate::ops::redact_error(
+                    err.with_data(data),
+                    &plan.secret_values,
+                ));
             }
             Ok(PipelineRunDone {
                 results,
@@ -909,6 +927,17 @@ impl RefreshOps for RealOps {
                 any_mutated_outside_txn: false,
             })
         })
+    }
+}
+
+/// Ask the server to cancel the statement `conn` is running. A request that could not be sent is
+/// reported rather than dropped: the statement may then still be running.
+async fn send_cancel(conn: &PgConn) -> Option<String> {
+    match conn.request_cancel().await {
+        Ok(()) => None,
+        Err(e) => Some(format!(
+            "The cancel request could not be sent ({e}); the statement may still be running on the server"
+        )),
     }
 }
 
@@ -930,11 +959,14 @@ async fn eval_verify_step(
             err
         })?,
         _ = ctx.cancel.cancelled() => {
-            let _ = conn.cancel_token().cancel_query(tokio_postgres::NoTls).await;
-            return Err(AppError::new(
+            let mut e = AppError::new(
                 ErrorKind::Cancelled,
                 format!("verify \"{}\" was cancelled", step.step_name),
-            ));
+            );
+            if let Some(w) = send_cancel(conn).await {
+                e = e.with_detail(w);
+            }
+            return Err(e);
         }
     };
 
