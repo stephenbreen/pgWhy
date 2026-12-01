@@ -100,15 +100,26 @@ fn missing(id: &ScriptId) -> pgwhy_core::AppError {
     )
 }
 
-/// Create (or overwrite by path) a library script.
+/// Create (or overwrite by path) a library script. With `create_only`, a path that already holds
+/// a script is refused (`data.code == "exists"`) instead of replaced: workflows link to scripts
+/// by id, so a silent overwrite changes what they run.
 #[tauri::command]
 pub async fn script_save<R: tauri::Runtime>(
     app: AppHandle<R>,
     path: String,
     content: String,
+    create_only: Option<bool>,
 ) -> AppResult<OpenedScript> {
     blocking(app, move |state| {
         state.with_library(|lib| {
+            if create_only.unwrap_or(false) && lib.exists(&path)? {
+                return Err(pgwhy_core::AppError::new(
+                    pgwhy_core::ErrorKind::Refused,
+                    format!("a script already exists at {path}"),
+                )
+                .with_hint("choose another name, or replace the existing script")
+                .with_data(serde_json::json!({ "code": "exists" })));
+            }
             let info = lib.save(&path, &content)?;
             let abs = lib
                 .absolute_path(&info.id)

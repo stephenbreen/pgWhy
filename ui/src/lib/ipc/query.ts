@@ -146,7 +146,7 @@ export const editorExplain = (
   tabId: string,
   sql: string,
   range: { from: number; to: number },
-  opts: { analyze: boolean; buffers?: boolean; rollback?: boolean },
+  opts: { analyze: boolean; buffers?: boolean; rollback?: boolean; inTransactionOk?: boolean },
 ) =>
   invoke<ExplainOutput>("editor_explain", {
     tabId,
@@ -156,6 +156,7 @@ export const editorExplain = (
     analyze: opts.analyze,
     buffers: opts.buffers ?? opts.analyze,
     rollback: opts.rollback ?? opts.analyze,
+    ...(opts.inTransactionOk ? { inTransactionOk: true } : {}),
   });
 
 export const editorCancel = (tabId: string) => invoke<void>("editor_cancel", { tabId });

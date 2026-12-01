@@ -19,6 +19,7 @@ pub mod endpoint;
 pub mod gates;
 pub mod ops;
 pub mod pgpass;
+pub mod plainsql;
 pub mod progress;
 pub mod retention;
 pub mod runner;
@@ -35,6 +36,7 @@ pub use ops::{
     DumpFormat, ErrorPolicy, RestoreOptions, RestoreOutcome,
 };
 pub use pgpass::{sweep_stale_pgpass, PgPassDir, PgPassFile};
+pub use plainsql::{check_plain_sql_restorable, scan_plain_sql, IssueReason, PlainSqlIssue};
 pub use progress::{ProgressEvent, ProgressPhase};
 pub use retention::{apply_retention, plan_retention, RetentionPlan, RetentionPolicy};
 pub use runner::{CancelHandle, FailureCause, RunContext, ToolRun};

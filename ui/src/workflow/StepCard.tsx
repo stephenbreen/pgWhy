@@ -1,7 +1,7 @@
 // WYSIWYG pipeline step card for Workflows v2 (delete_rows, insert_rows, update_mask, sql, verify).
 // Supports Smart 4-level catalog hints, live compiled SQL preview, and one-click Convert to SQL.
 
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { ScriptInfo } from "../lib/ipc/scripts";
 import * as w from "../lib/ipc/workflow";
 import type { CatalogHints } from "./useCatalogHints";
@@ -141,6 +141,31 @@ function textToList(raw: string): w.CellValue {
   return { kind: "list", items };
 }
 
+/** Comma-separated list input. The raw text stays in local state while typing (parsing drops empty
+ * parts, which would erase a freshly typed comma); it follows the value only when that changes
+ * from outside. */
+function ListInput({ value, ariaLabel, onChange }: { value: w.CellValue; ariaLabel?: string; onChange: (next: w.CellValue) => void }) {
+  const listVal: w.CellValue = value.kind === "list" ? value : { kind: "list", items: [] };
+  const propText = listToText(listVal);
+  const [raw, setRaw] = useState(propText);
+  useEffect(() => {
+    setRaw((cur) => (listToText(textToList(cur)) === propText ? cur : propText));
+  }, [propText]);
+  return (
+    <input
+      aria-label={ariaLabel ?? "Comma-separated values"}
+      className="mono wf-cell-input"
+      value={raw}
+      placeholder="admin, qa, {{extra_role}}"
+      onChange={(e) => {
+        setRaw(e.target.value);
+        onChange(textToList(e.target.value));
+      }}
+      onBlur={() => setRaw(propText)}
+    />
+  );
+}
+
 function CellValueEditor({
   value,
   params,
@@ -157,16 +182,7 @@ function CellValueEditor({
   onChange: (next: w.CellValue) => void;
 }) {
   if (listMode) {
-    const listVal: w.CellValue = value.kind === "list" ? value : { kind: "list", items: [] };
-    return (
-      <input
-        aria-label={ariaLabel ?? "Comma-separated values"}
-        className="mono wf-cell-input"
-        value={listToText(listVal)}
-        placeholder="admin, qa, {{extra_role}}"
-        onChange={(e) => onChange(textToList(e.target.value))}
-      />
-    );
+    return <ListInput value={value} ariaLabel={ariaLabel} onChange={onChange} />;
   }
 
   return (
@@ -264,6 +280,20 @@ function CellValueEditor({
   );
 }
 
+/** Replace the filter; `all_rows` only applies with no conditions, so adding one clears it. */
+function withConditions<T extends { all_rows?: boolean }>(step: T, conditions: w.Predicate[], combinator: w.LogicalOp): T {
+  const { all_rows: _drop, ...rest } = step;
+  void _drop;
+  return { ...(conditions.length > 0 ? rest : step), conditions, combinator } as unknown as T;
+}
+
+/** Set or clear the explicit "every row" opt-in (omitted rather than false). */
+function withAllRows<T extends { all_rows?: boolean }>(step: T, checked: boolean): T {
+  const { all_rows: _drop, ...rest } = step;
+  void _drop;
+  return (checked ? { ...rest, all_rows: true } : rest) as unknown as T;
+}
+
 function PredicateListEditor({
   conditions,
   combinator,
@@ -271,6 +301,7 @@ function PredicateListEditor({
   params,
   idPrefix,
   emptyHint,
+  allRows,
   onChange,
 }: {
   conditions: w.Predicate[];
@@ -279,6 +310,8 @@ function PredicateListEditor({
   params: w.WorkflowParam[];
   idPrefix: string;
   emptyHint?: string;
+  /** explicit opt-in shown while there are no conditions */
+  allRows?: { checked: boolean; label: string; onChange: (checked: boolean) => void };
   onChange: (conditions: w.Predicate[], combinator: w.LogicalOp) => void;
 }) {
   const colListId = `${idPrefix}-pred-cols`;
@@ -336,7 +369,15 @@ function PredicateListEditor({
         ))}
       </datalist>
       {conditions.length === 0 ? (
-        emptyHint ? <p className="muted wf-empty-hint">{emptyHint}</p> : null
+        <>
+          {emptyHint && <p className="muted wf-empty-hint">{emptyHint}</p>}
+          {allRows && (
+            <label className="check">
+              <input type="checkbox" checked={allRows.checked} onChange={(e) => allRows.onChange(e.target.checked)} />
+              {allRows.label}
+            </label>
+          )}
+        </>
       ) : (
         <div className="wf-predicate-rows">
           {conditions.map((cond, idx) => (
@@ -471,8 +512,13 @@ function DeleteRowsBody({
           columnNames={cols}
           params={params}
           idPrefix={idPrefix}
-          emptyHint="No WHERE filter — deletes all rows in the table."
-          onChange={(conditions, combinator) => onChange({ ...step, conditions, combinator })}
+          emptyHint="No WHERE filter — this would delete every row in the table."
+          allRows={{
+            checked: !!step.all_rows,
+            label: `Apply to every row in ${step.table || "the table"}`,
+            onChange: (checked) => onChange(withAllRows(step, checked)),
+          }}
+          onChange={(conditions, combinator) => onChange(withConditions(step, conditions, combinator))}
         />
       ) : (
         <div className="checks">
@@ -927,8 +973,13 @@ function UpdateMaskBody({
         columnNames={cols}
         params={params}
         idPrefix={idPrefix}
-        emptyHint="No WHERE filter — updates every row in the table."
-        onChange={(conditions, combinator) => onChange({ ...step, conditions, combinator })}
+        emptyHint="No WHERE filter — this would update every row in the table."
+        allRows={{
+          checked: !!step.all_rows,
+          label: `Apply to every row in ${step.table || "the table"}`,
+          onChange: (checked) => onChange(withAllRows(step, checked)),
+        }}
+        onChange={(conditions, combinator) => onChange(withConditions(step, conditions, combinator))}
       />
     </div>
   );

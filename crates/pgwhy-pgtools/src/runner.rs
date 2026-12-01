@@ -616,6 +616,17 @@ impl FailureCollector {
                 self.errors_ignored = n.trim().parse().ok();
             }
         }
+        if let Some(msg) = crate::progress::psql_script_error(line) {
+            // A psql script statement failed; psql itself carries on and exits 0 unless
+            // ON_ERROR_STOP is set, so each one is a failed item.
+            self.error_lines += 1;
+            self.items.push(FailedItem {
+                object: current.map(str::to_string),
+                error: truncate(msg.trim(), 500),
+                command: None,
+            });
+            return;
+        }
         if let LineEvent::Error(e) = ev {
             self.error_lines += 1;
             // Item failures: "could not execute query: ERROR: ...", "COPY failed for table
@@ -745,7 +756,7 @@ pub fn classify(run: &ToolRun) -> FailureCause {
     ]) {
         return FailureCause::MissingObject;
     }
-    if run.tool == ToolKind::PgRestore
+    if matches!(run.tool, ToolKind::PgRestore | ToolKind::Psql)
         && (!run.failed_items.is_empty() || run.errors_ignored.is_some())
     {
         return FailureCause::ObjectErrors;
@@ -850,7 +861,7 @@ pub fn classify_failure(run: &ToolRun) -> AppError {
                 (
                     ErrorKind::ToolFailed,
                     None,
-                    format!("pg_restore failed on {n} item(s); first: {first}"),
+                    format!("{tool} failed on {n} item(s); first: {first}"),
                     None,
                 )
             }

@@ -57,24 +57,82 @@ fn qualified_table(schema: &str, table: &str) -> AppResult<String> {
             "a step is missing its table name",
         ));
     }
-    if s.is_empty() {
-        Ok(quote_ident_always(t))
-    } else {
-        Ok(format!(
-            "{}.{}",
-            quote_ident_always(s),
-            quote_ident_always(t)
-        ))
-    }
+    // An empty schema must not fall back to `search_path`; the builder UI assumes `public`.
+    let s = if s.is_empty() { "public" } else { s };
+    Ok(format!(
+        "{}.{}",
+        quote_ident_always(s),
+        quote_ident_always(t)
+    ))
 }
 
-/// Quote a PostgreSQL string literal (`standard_conforming_strings = on`), rejecting NUL bytes.
+/// Reject expression fragments that could escape their position: a line/block comment or a
+/// semicolon outside quotes would comment out or terminate the surrounding statement.
+fn check_expression_safe(sql: &str) -> AppResult<()> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let bad = |what: &str| {
+        Err(AppError::new(
+            ErrorKind::Config,
+            format!("SQL expression cannot contain {what} outside quotes: {sql}"),
+        )
+        .with_hint("use a single expression; put multiple statements in a Run SQL step"))
+    };
+    let mut i = 0;
+    while i < len {
+        match bytes[i] {
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => return bad("a line comment (--)"),
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => return bad("a block comment (/* */)"),
+            b';' => return bad("a semicolon"),
+            q @ (b'\'' | b'"') => {
+                let escape = q == b'\''
+                    && i > 0
+                    && matches!(bytes[i - 1], b'e' | b'E')
+                    && (i == 1 || !is_ident_byte(bytes[i - 2]));
+                i += 1;
+                while i < len {
+                    if escape && bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == q {
+                        if i + 1 < len && bytes[i + 1] == q {
+                            i += 2;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'$' if i == 0 || !is_ident_byte(bytes[i - 1]) => {
+                if let Some(tag_end) = dollar_tag_end(bytes, i) {
+                    let tag = &sql[i..=tag_end];
+                    match sql[tag_end + 1..].find(tag) {
+                        Some(rel) => i = tag_end + 1 + rel + tag.len() - 1,
+                        None => return Ok(()),
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Quote a PostgreSQL string literal that is safe under both `standard_conforming_strings`
+/// settings: plain `'..'` when the value has no backslash, otherwise an `E'..'` literal with both
+/// backslash and quote escaped. Rejects NUL bytes.
 pub fn quote_sql_literal(value: &str) -> AppResult<String> {
     if value.contains('\0') {
         return Err(AppError::new(
             ErrorKind::Config,
             "SQL text values cannot contain NUL (\\0) bytes",
         ));
+    }
+    if value.contains('\\') {
+        let escaped = value.replace('\\', "\\\\").replace('\'', "''");
+        return Ok(format!("E'{escaped}'"));
     }
     Ok(format!("'{}'", value.replace('\'', "''")))
 }
@@ -84,6 +142,12 @@ struct CompilerCtx<'a> {
     mode: &'a CompileMode<'a>,
     referenced: BTreeSet<String>,
     warnings: Vec<String>,
+    /// Blocking problems found while compiling (merged into [`CompiledStep::problems`]).
+    problems: Vec<String>,
+    /// Name of the step being compiled (for error messages).
+    step_name: String,
+    /// True only while compiling an insert cell, where `NULL` is a legitimate value.
+    allow_null: bool,
 }
 
 impl<'a> CompilerCtx<'a> {
@@ -93,6 +157,79 @@ impl<'a> CompilerCtx<'a> {
             mode,
             referenced: BTreeSet::new(),
             warnings: Vec::new(),
+            problems: Vec::new(),
+            step_name: String::new(),
+            allow_null: false,
+        }
+    }
+
+    /// An empty filter on a DELETE/UPDATE is only allowed with explicit `all_rows` intent;
+    /// otherwise it is a blocking problem (a typo'd or missing `conditions` key must not silently
+    /// become "every row"). With intent it stays as a visible warning.
+    fn check_unscoped(&mut self, qt: &str, verb: &str, all_rows: bool) {
+        if all_rows {
+            self.warnings
+                .push(format!("{verb} every row in {qt} (no WHERE filter)."));
+        } else {
+            self.problems.push(format!(
+                "{verb} every row in {qt} because it has no WHERE conditions; add a filter, or confirm \"all rows\" on this step"
+            ));
+        }
+    }
+
+    /// Execute-mode handling of an unset optional parameter.
+    ///
+    /// Rule: `NULL` is only a sensible substitute where it is a legitimate value (an insert cell).
+    /// Everywhere else it changes meaning destructively: a hash salt or `FixedValue` would write
+    /// `NULL` into every matched row, `col = NULL` silently matches nothing, `IN (NULL)` never
+    /// matches, and an expression may concatenate to `NULL`. There an unset optional parameter is a
+    /// blocking error that names the parameter and the step.
+    fn unset_optional(&self, name: &str) -> AppResult<String> {
+        if self.allow_null {
+            return Ok("NULL".into());
+        }
+        Err(AppError::new(
+            ErrorKind::Refused,
+            format!(
+                "optional parameter \"{name}\" has no value but step \"{}\" uses it where NULL would change the result (mask salt, hash input, comparison or expression)",
+                self.step_name
+            ),
+        )
+        .with_hint(format!(
+            "give \"{name}\" a value or default, or mark it required"
+        )))
+    }
+
+    /// Record a blocking problem for every declared `{{param}}` placeholder found inside a quoted
+    /// region (`kind` describes the region). Placeholders are never substituted there, so letting
+    /// the SQL run would execute the literal placeholder text (e.g. a delete that matches nothing,
+    /// or everything).
+    fn flag_quoted_placeholders(&mut self, region: &str, kind: &str) {
+        let mut names: Vec<String> = Vec::new();
+        let mut rest = region;
+        while let Some(start) = rest.find("{{") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find("}}") else { break };
+            let candidate = after[..end].trim();
+            if self.params.contains_key(candidate) && !names.iter().any(|n| n == candidate) {
+                names.push(candidate.to_string());
+            }
+            rest = &after[end + 2..];
+        }
+        for name in names {
+            let needle = format!("{{{{{name}}}}}");
+            let msg = if kind == "a dollar-quoted body" {
+                format!(
+                    "parameter {needle} appears inside a dollar-quoted body (e.g. a DO block or function body) and is never substituted there; restructure so the value is passed outside the body"
+                )
+            } else {
+                format!(
+                    "parameter {needle} appears inside {kind} and would not be substituted; write {needle} unquoted so pgWhy quotes it safely"
+                )
+            };
+            if !self.problems.contains(&msg) {
+                self.problems.push(msg);
+            }
         }
     }
 
@@ -132,7 +269,7 @@ impl<'a> CompilerCtx<'a> {
                 if decl.kind == ParamType::Secret {
                     match secrets.get(name) {
                         Some(s) if !s.expose().is_empty() => quote_sql_literal(s.expose()),
-                        _ if !decl.required => Ok("NULL".into()),
+                        _ if !decl.required => self.unset_optional(name),
                         _ => Err(AppError::new(
                             ErrorKind::Refused,
                             format!("missing required secret parameter \"{name}\""),
@@ -146,7 +283,7 @@ impl<'a> CompilerCtx<'a> {
                         .or_else(|| decl.default.as_deref().filter(|s| !s.is_empty()));
                     match val {
                         Some(v) => format_typed_param(decl, v),
-                        None if !decl.required => Ok("NULL".into()),
+                        None if !decl.required => self.unset_optional(name),
                         None => Err(AppError::new(
                             ErrorKind::Refused,
                             format!("missing required parameter \"{name}\""),
@@ -195,12 +332,18 @@ impl<'a> CompilerCtx<'a> {
                 out.push_str(&sql[start..i]);
                 continue;
             }
-            // Single-quoted string `'...'` (with `''` escapes)
+            // Single-quoted string `'...'` (with `''` escapes; `E'...'` also honours backslashes)
             if bytes[i] == b'\'' {
                 let start = i;
+                // `E'..'` / `e'..'` only when the `E` itself starts a token.
+                let escape_string = start > 0
+                    && matches!(bytes[start - 1], b'e' | b'E')
+                    && (start == 1 || !is_ident_byte(bytes[start - 2]));
                 i += 1;
                 while i < len {
-                    if bytes[i] == b'\'' {
+                    if escape_string && bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == b'\'' {
                         if i + 1 < len && bytes[i + 1] == b'\'' {
                             i += 2;
                         } else {
@@ -212,17 +355,12 @@ impl<'a> CompilerCtx<'a> {
                     }
                 }
                 let literal = &sql[start..i];
-                for p in self.params.keys() {
-                    let needle = format!("{{{{{p}}}}}");
-                    if literal.contains(&needle) {
-                        let msg = format!(
-                            "parameter {needle} appears inside single quotes; write {needle} unquoted so pgWhy quotes it safely"
-                        );
-                        if !self.warnings.contains(&msg) {
-                            self.warnings.push(msg);
-                        }
-                    }
-                }
+                let kind = if escape_string {
+                    "an E'' string"
+                } else {
+                    "a single-quoted string"
+                };
+                self.flag_quoted_placeholders(literal, kind);
                 out.push_str(literal);
                 continue;
             }
@@ -246,16 +384,22 @@ impl<'a> CompilerCtx<'a> {
                 continue;
             }
             // Dollar-quoted body `$tag$...$tag$`
-            if bytes[i] == b'$' {
+            // (a `$` continuing an identifier like `a$b$` is not a tag opener)
+            if bytes[i] == b'$' && (i == 0 || !is_ident_byte(bytes[i - 1])) {
                 if let Some(tag_end) = dollar_tag_end(bytes, i) {
                     let tag = &sql[i..=tag_end];
                     let body_start = tag_end + 1;
                     if let Some(rel) = sql[body_start..].find(tag) {
                         let end = body_start + rel + tag.len();
+                        self.flag_quoted_placeholders(
+                            &sql[body_start..end],
+                            "a dollar-quoted body",
+                        );
                         out.push_str(&sql[i..end]);
                         i = end;
                         continue;
                     } else {
+                        self.flag_quoted_placeholders(&sql[body_start..], "a dollar-quoted body");
                         out.push_str(&sql[i..]);
                         break;
                     }
@@ -305,7 +449,8 @@ impl<'a> CompilerCtx<'a> {
                         "SQL expression cell cannot be empty",
                     ));
                 }
-                self.substitute_sql(trimmed)
+                check_expression_safe(trimmed)?;
+                Ok(format!("({})", self.substitute_sql(trimmed)?))
             }
             CellValue::List { items } => {
                 if items.is_empty() {
@@ -397,6 +542,11 @@ impl<'a> CompilerCtx<'a> {
     }
 }
 
+/// Bytes that can continue an identifier (non-ASCII bytes count, as PostgreSQL allows them).
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
 fn dollar_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
     if start >= bytes.len() || bytes[start] != b'$' {
         return None;
@@ -446,6 +596,7 @@ pub fn compile_step(
     scripts: Option<&dyn ScriptSource>,
 ) -> AppResult<CompiledStep> {
     let mut ctx = CompilerCtx::new(params, mode);
+    ctx.step_name = step.name.clone();
 
     let sql = match &step.kind {
         StepKind::DeleteRows {
@@ -457,12 +608,12 @@ pub fn compile_step(
             match del_mode {
                 DeleteMode::DeleteWhere {
                     conditions,
+                    all_rows,
                     combinator,
                 } => match ctx.compile_where(conditions, *combinator)? {
                     Some(where_sql) => format!("DELETE FROM {qt}\nWHERE {where_sql};"),
                     None => {
-                        ctx.warnings
-                            .push(format!("Deletes every row in {qt} (no WHERE filter)."));
+                        ctx.check_unscoped(&qt, "Deletes", *all_rows);
                         format!("DELETE FROM {qt};")
                     }
                 },
@@ -534,7 +685,10 @@ pub fn compile_step(
                 }
                 let mut vals = Vec::with_capacity(row.len());
                 for cell in row {
-                    vals.push(ctx.compile_cell(cell)?);
+                    ctx.allow_null = true;
+                    let compiled = ctx.compile_cell(cell);
+                    ctx.allow_null = false;
+                    vals.push(compiled?);
                 }
                 row_sqls.push(format!("  ({})", vals.join(", ")));
             }
@@ -605,6 +759,7 @@ pub fn compile_step(
             schema,
             table,
             conditions,
+            all_rows,
             combinator,
             assignments,
         } => {
@@ -675,14 +830,16 @@ pub fn compile_step(
                                 format!("custom mask expression for column \"{col}\" is empty"),
                             ));
                         }
-                        ctx.substitute_sql(trimmed)?
+                        check_expression_safe(trimmed)?;
+                        format!("({})", ctx.substitute_sql(trimmed)?)
                     }
                 };
                 sets.push(format!("  {qcol} = {rhs}"));
             }
             let mut sql = format!("UPDATE {qt}\nSET\n{}", sets.join(",\n"));
-            if let Some(where_sql) = ctx.compile_where(conditions, *combinator)? {
-                sql.push_str(&format!("\nWHERE {where_sql}"));
+            match ctx.compile_where(conditions, *combinator)? {
+                Some(where_sql) => sql.push_str(&format!("\nWHERE {where_sql}")),
+                None => ctx.check_unscoped(&qt, "Updates", *all_rows),
             }
             sql.push(';');
             sql
@@ -738,7 +895,7 @@ pub fn compile_step(
     };
 
     // Static SQL safety checks (skip placeholder-only unresolved library comment).
-    let mut problems = Vec::new();
+    let mut problems = std::mem::take(&mut ctx.problems);
     let check_sql = if matches!(mode, CompileMode::Template) {
         // Replace remaining {{param}} with a safe dummy literal so query::analyze parses cleanly.
         replace_template_placeholders_for_analysis(&sql, params)
@@ -812,6 +969,18 @@ pub fn convert_step_to_sql(
     params: &[WorkflowParam],
     scripts: Option<&dyn ScriptSource>,
 ) -> AppResult<WorkflowStep> {
+    // A verify step's pass/fail assertion cannot be expressed as a plain SQL step (the SQL would
+    // just run a count query that always succeeds), so converting would silently drop the check.
+    if step.is_verify() {
+        return Err(AppError::new(
+            ErrorKind::Config,
+            format!(
+                "verify step \"{}\" cannot be converted to SQL because the assertion would be lost",
+                step.name
+            ),
+        )
+        .with_hint("edit the assertion directly (use a custom SQL assertion for full control)"));
+    }
     let compiled = compile_step(step, params, &CompileMode::Template, scripts)?;
     Ok(WorkflowStep {
         id: step.id.clone(),
@@ -899,6 +1068,7 @@ mod tests {
                             value: None,
                         },
                     ],
+                    all_rows: false,
                     combinator: LogicalOp::Or,
                 },
             },
@@ -1020,6 +1190,7 @@ mod tests {
                         name: "min_age".into(),
                     }),
                 }],
+                all_rows: false,
                 combinator: LogicalOp::And,
                 assignments: vec![
                     MaskAssignment {
@@ -1112,6 +1283,238 @@ mod tests {
         assert!(compiled
             .sql
             .contains("SELECT '{{admin_email}}', 'admin@test.local';"));
-        assert_eq!(compiled.warnings.len(), 1);
+        assert!(compiled.warnings.is_empty());
+        assert_eq!(compiled.problems.len(), 1, "{:?}", compiled.problems);
+        assert!(compiled.problems[0].contains("single-quoted"));
+    }
+
+    fn sql_step(sql: &str) -> WorkflowStep {
+        WorkflowStep {
+            id: "q".into(),
+            name: "Q".into(),
+            enabled: true,
+            no_transaction: false,
+            kind: StepKind::Sql {
+                body: SqlStepBody::Inline { sql: sql.into() },
+            },
+        }
+    }
+
+    fn compile_preview(sql: &str) -> CompiledStep {
+        let empty = HashMap::new();
+        compile_step(
+            &sql_step(sql),
+            &params(),
+            &CompileMode::Preview { values: &empty },
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn placeholder_in_quoted_regions_is_blocking_in_every_mode() {
+        let cases = [
+            ("SELECT '{{admin_email}}';", "single-quoted"),
+            ("SELECT E'{{admin_email}}';", "E'' string"),
+            (
+                "DO $$ BEGIN DELETE FROM t WHERE e = '{{admin_email}}'; END $$;",
+                "dollar-quoted",
+            ),
+            (
+                "DO $b$ BEGIN PERFORM {{admin_email}}; END $b$;",
+                "dollar-quoted",
+            ),
+        ];
+        let empty = HashMap::new();
+        let secrets = HashMap::new();
+        for (sql, what) in cases {
+            for mode in [
+                CompileMode::Template,
+                CompileMode::Preview { values: &empty },
+                CompileMode::Execute {
+                    values: &empty,
+                    secrets: &secrets,
+                },
+            ] {
+                let c = compile_step(&sql_step(sql), &params(), &mode, None).unwrap();
+                assert!(
+                    c.problems.iter().any(|p| p.contains(what)),
+                    "{sql}: {:?}",
+                    c.problems
+                );
+            }
+        }
+        // Undeclared placeholder-looking text in quotes and unquoted use stay fine.
+        assert!(compile_preview("SELECT '{{nope}}', {{admin_email}};")
+            .problems
+            .is_empty());
+    }
+
+    #[test]
+    fn e_string_backslash_quote_does_not_terminate() {
+        let c = compile_preview(r"SELECT E'it\'s',{{admin_email}};");
+        assert!(c.sql.ends_with("'admin@test.local';"), "{}", c.sql);
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
+        // Inside the same E string a placeholder after the escaped quote is still seen.
+        let c = compile_preview(r"SELECT E'a\'{{admin_email}}';");
+        assert!(c.problems.iter().any(|p| p.contains("E'' string")));
+    }
+
+    #[test]
+    fn dollar_inside_identifier_is_not_a_quote_opener() {
+        let c = compile_preview("SELECT a$b$ FROM t WHERE x = {{admin_email}};");
+        assert!(c.sql.contains("x = 'admin@test.local'"), "{}", c.sql);
+        assert!(c.problems.is_empty(), "{:?}", c.problems);
+    }
+
+    #[test]
+    fn unset_optional_param_blocks_destructive_uses_but_not_insert_cells() {
+        let mut ps = params();
+        ps.push(WorkflowParam {
+            name: "salt".into(),
+            label: None,
+            description: None,
+            kind: ParamType::Text,
+            required: false,
+            default: None,
+        });
+        let empty = HashMap::new();
+        let secrets = HashMap::new();
+        let mode = CompileMode::Execute {
+            values: &empty,
+            secrets: &secrets,
+        };
+        let mask = WorkflowStep {
+            id: "m".into(),
+            name: "Mask users".into(),
+            enabled: true,
+            no_transaction: false,
+            kind: StepKind::UpdateMask {
+                schema: "public".into(),
+                table: "users".into(),
+                conditions: Vec::new(),
+                all_rows: true,
+                combinator: LogicalOp::And,
+                assignments: vec![MaskAssignment {
+                    column: "ssn".into(),
+                    transform: MaskTransform::Sha256Hash {
+                        salt: Some(CellValue::Param {
+                            name: "salt".into(),
+                        }),
+                    },
+                }],
+            },
+        };
+        let err = compile_step(&mask, &ps, &mode, None).unwrap_err();
+        assert!(err.message.contains("\"salt\"") && err.message.contains("Mask users"));
+
+        let ins = WorkflowStep {
+            id: "i".into(),
+            name: "Seed".into(),
+            enabled: true,
+            no_transaction: false,
+            kind: StepKind::InsertRows {
+                schema: "public".into(),
+                table: "t".into(),
+                columns: vec!["a".into()],
+                rows: vec![vec![CellValue::Param {
+                    name: "salt".into(),
+                }]],
+                on_conflict: ConflictPolicy::Error,
+            },
+        };
+        let c = compile_step(&ins, &ps, &mode, None).unwrap();
+        assert!(c.sql.contains("(NULL)"), "{}", c.sql);
+    }
+
+    #[test]
+    fn unscoped_delete_and_update_need_explicit_all_rows() {
+        let empty = HashMap::new();
+        let mode = CompileMode::Preview { values: &empty };
+        for all_rows in [false, true] {
+            let del = WorkflowStep {
+                id: "d".into(),
+                name: "Del".into(),
+                enabled: true,
+                no_transaction: false,
+                kind: StepKind::DeleteRows {
+                    schema: "public".into(),
+                    table: "users".into(),
+                    mode: DeleteMode::DeleteWhere {
+                        conditions: Vec::new(),
+                        all_rows,
+                        combinator: LogicalOp::And,
+                    },
+                },
+            };
+            let c = compile_step(&del, &params(), &mode, None).unwrap();
+            assert_eq!(c.problems.is_empty(), all_rows, "{:?}", c.problems);
+            assert_eq!(c.warnings.len(), usize::from(all_rows));
+        }
+        // Legacy TOML without `all_rows` loads (and is flagged at compile time).
+        let json = r#"{"kind":"delete_rows","schema":"public","table":"u","mode":"delete_where"}"#;
+        let kind: StepKind = serde_json::from_str(json).unwrap();
+        assert!(matches!(
+            kind,
+            StepKind::DeleteRows {
+                mode: DeleteMode::DeleteWhere {
+                    all_rows: false,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn literal_quoting_is_safe_without_standard_conforming_strings() {
+        assert_eq!(quote_sql_literal("a'b").unwrap(), "'a''b'");
+        assert_eq!(quote_sql_literal("a\\b").unwrap(), "E'a\\\\b'");
+        assert_eq!(quote_sql_literal("a\\'b").unwrap(), "E'a\\\\''b'");
+        assert_eq!(quote_sql_literal("end\\").unwrap(), "E'end\\\\'");
+    }
+
+    #[test]
+    fn expression_cells_are_parenthesised_and_reject_escapes() {
+        let empty = HashMap::new();
+        let mk = |sql: &str| WorkflowStep {
+            id: "w".into(),
+            name: "W".into(),
+            enabled: true,
+            no_transaction: false,
+            kind: StepKind::DeleteRows {
+                schema: "".into(),
+                table: "users".into(),
+                mode: DeleteMode::DeleteWhere {
+                    conditions: vec![Predicate {
+                        column: "a".into(),
+                        op: FilterOp::Eq,
+                        value: Some(CellValue::Expr { sql: sql.into() }),
+                    }],
+                    all_rows: false,
+                    combinator: LogicalOp::And,
+                },
+            },
+        };
+        let mode = CompileMode::Preview { values: &empty };
+        let c = compile_step(&mk("1 OR 1=1"), &params(), &mode, None).unwrap();
+        assert!(c.sql.contains("\"a\" = (1 OR 1=1)"), "{}", c.sql);
+        assert!(c.sql.starts_with("DELETE FROM \"public\".\"users\""));
+        for bad in ["1 -- x", "1 /* x */", "1; DROP TABLE t"] {
+            assert!(
+                compile_step(&mk(bad), &params(), &mode, None).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(compile_step(&mk("';--;/*'"), &params(), &mode, None).is_ok());
+    }
+
+    #[test]
+    fn convert_refuses_verify_steps() {
+        let tpl = starter_templates();
+        let wf = &tpl[0].workflow;
+        let verify = wf.steps.iter().find(|s| s.is_verify()).unwrap();
+        let err = convert_step_to_sql(verify, &wf.parameters, None).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Config);
     }
 }

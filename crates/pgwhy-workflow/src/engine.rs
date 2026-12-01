@@ -450,6 +450,39 @@ impl Engine {
                 return rep;
             }
         };
+        // A retry that skips the transforms and reuses staging is only sound while the
+        // transform steps are the ones that built that staging. When they changed, re-restore a
+        // fresh staging database from the kept backup and run the current steps instead.
+        let mut caller_warnings = caller_warnings;
+        let mut offer = offer;
+        if offer.reuses_work_db && offer.begins_at > StepId::PostRestore {
+            let now = match retry::pipeline_pins(&workflow, Some(&*deps.scripts)) {
+                Ok((_, t)) => t,
+                Err(e) => return PreflightReport::refused_early(&workflow, e),
+            };
+            if now != rec.transforms_hash {
+                if let Some(why) = retry::backup_problem(&rec) {
+                    let e = AppError::new(
+                        ErrorKind::Refused,
+                        "the workflow's transform steps changed since this run, so its staging database can't be reused",
+                    )
+                    .with_hint(format!(
+                        "re-running them needs the backup, but {why}; re-dump from scratch instead"
+                    ));
+                    return PreflightReport::refused_early(&workflow, e);
+                }
+                caller_warnings.push(
+                    "The workflow's transform steps changed since this run, so staging is restored again from the kept backup and the current steps run on it."
+                        .into(),
+                );
+                offer = crate::history::RetryOffer {
+                    from: offer.from,
+                    begins_at: StepId::CreateDatabase,
+                    reuses_backup: true,
+                    reuses_work_db: false,
+                };
+            }
+        }
         // A kept backup or staging database is only as fresh as its run: a newer successful
         // refresh of this workflow would be overwritten with older data. Re-dumping is safe.
         if offer.reuses_backup || offer.reuses_work_db {
@@ -543,7 +576,7 @@ impl Engine {
         request: StartRequest,
         sink: EventSink,
     ) -> AppResult<RunId> {
-        let mut t = lock(&self.inner.tickets).remove(ticket).ok_or_else(|| {
+        let t = lock(&self.inner.tickets).remove(ticket).ok_or_else(|| {
             AppError::new(ErrorKind::Refused, "this confirmation has expired")
                 .with_hint("run the workflow again")
         })?;
@@ -553,7 +586,40 @@ impl Engine {
                     .with_hint("run the workflow again"),
             );
         }
-        if request.fingerprint != t.plan.fingerprint {
+        // Everything that can refuse runs against a copy of the plan first. A refusal (wrong
+        // typed name, missing secret, scripts changed) hands the ticket back, still holding the
+        // run lock and the plan as preflighted, so the user can fix it and confirm again; only a
+        // run that actually starts consumes it.
+        let plan = match self.prepare_start(&t, &request) {
+            Ok(p) => p,
+            Err(e) => {
+                lock(&self.inner.tickets).insert(ticket.to_string(), t);
+                return Err(e);
+            }
+        };
+        let mut t = t;
+        t.plan = plan;
+        if request.remember && t.can_remember {
+            if let Some(store) = &self.inner.config.workflows {
+                if let Ok(mut wf) = store.get(&t.plan.workflow.id) {
+                    wf.remembered_confirmation = Some(crate::definition::RememberedConfirmation {
+                        fingerprint: t.plan.fingerprint.clone(),
+                        remembered_at: now_rfc3339(),
+                    });
+                    if let Err(e) = store.save(&wf) {
+                        tracing::warn!(error = %e, "could not save the remembered confirmation");
+                    }
+                }
+            }
+        }
+        self.spawn(t.plan, t.lock, sink)
+    }
+
+    /// Validate a start request against a ticket and return the plan to run, without consuming
+    /// anything.
+    fn prepare_start(&self, t: &Ticket, request: &StartRequest) -> AppResult<RunPlan> {
+        let mut plan = t.plan.clone();
+        if request.fingerprint != plan.fingerprint {
             return Err(AppError::new(
                 ErrorKind::Refused,
                 "the confirmation does not match the checked plan; run the workflow again",
@@ -561,15 +627,15 @@ impl Engine {
         }
         // Backend-enforced exact typed database-name confirmation on Staging and Production.
         if matches!(
-            t.plan.target.env_tag,
+            plan.target.env_tag,
             pgwhy_core::config::EnvTag::Staging | pgwhy_core::config::EnvTag::Production
         ) {
             let ctx = crate::destructive::DestructiveContext::new(
-                t.plan.target.server_key(),
-                t.plan.target.name.clone(),
-                t.plan.target_db(),
-                t.plan.target.env_tag,
-                format!("workflow \"{}\"", t.plan.workflow.name),
+                plan.target.server_key(),
+                plan.target.name.clone(),
+                plan.target_db(),
+                plan.target.env_tag,
+                format!("workflow \"{}\"", plan.workflow.name),
             );
             crate::destructive::require_typed_name(
                 &ctx,
@@ -577,34 +643,45 @@ impl Engine {
             )?;
         }
         if let Some(pause) = request.pause_before_swap {
-            if !t.plan.workflow.is_in_place()
-                && t.plan.workflow.options.strategy == ReplaceStrategy::StagingSwap
+            if !plan.workflow.is_in_place()
+                && plan.workflow.options.strategy == ReplaceStrategy::StagingSwap
             {
-                t.plan.pause_before_swap = pause;
+                plan.pause_before_swap = pause;
             }
         }
         if request.dry_run {
-            if !t.plan.workflow.is_in_place() {
+            if !plan.workflow.is_in_place() {
                 return Err(AppError::new(
                     ErrorKind::Refused,
                     "dry run is only supported for in-place workflows",
                 ));
             }
-            t.plan.dry_run = true;
-            t.plan.pre_run_backup = false;
+            plan.dry_run = true;
+            plan.pre_run_backup = false;
         }
         // Compile v2 pipeline steps with runtime parameters + in-memory-only secrets.
-        if !t.plan.workflow.steps.is_empty() {
+        if !plan.workflow.steps.is_empty() {
             let scripts_src = self
                 .inner
                 .real
                 .as_ref()
                 .map(|r| &*r.scripts as &dyn crate::real::ScriptSource);
+            if let Some(pin) = &plan.pipeline_pin {
+                let (now, _) = crate::retry::pipeline_pins(&plan.workflow, scripts_src)?;
+                if now.as_ref() != Some(pin) {
+                    return Err(AppError::new(
+                        ErrorKind::Refused,
+                        "the workflow's scripts changed since you confirmed; re-check the workflow before running it",
+                    )
+                    .with_hint("run the check again to see the current steps"));
+                }
+            }
             let secrets_map: HashMap<String, pgwhy_core::secret::Secret> = request
                 .secret_params
-                .into_iter()
-                .map(|(k, v)| (k, pgwhy_core::secret::Secret::new(v)))
+                .iter()
+                .map(|(k, v)| (k.clone(), pgwhy_core::secret::Secret::new(v.clone())))
                 .collect();
+            plan.secret_values = secrets_map.values().cloned().collect();
             let exec_mode = crate::compiler::CompileMode::Execute {
                 values: &request.params,
                 secrets: &secrets_map,
@@ -613,13 +690,13 @@ impl Engine {
                 values: &request.params,
             };
             let mut compiled_pipeline = Vec::new();
-            for step in &t.plan.workflow.steps {
+            for step in &plan.workflow.steps {
                 if !step.enabled {
                     continue;
                 }
                 let exec_step = crate::compiler::compile_step(
                     step,
-                    &t.plan.workflow.parameters,
+                    &plan.workflow.parameters,
                     &exec_mode,
                     scripts_src,
                 )?;
@@ -635,7 +712,7 @@ impl Engine {
                 }
                 let preview_step = crate::compiler::compile_step(
                     step,
-                    &t.plan.workflow.parameters,
+                    &plan.workflow.parameters,
                     &preview_mode,
                     scripts_src,
                 )?;
@@ -658,22 +735,9 @@ impl Engine {
                 });
             }
             // `secrets_map` drops here, zeroing its temporary copies via `Secret::drop`.
-            t.plan.pipeline = compiled_pipeline;
+            plan.pipeline = compiled_pipeline;
         }
-        if request.remember && t.can_remember {
-            if let Some(store) = &self.inner.config.workflows {
-                if let Ok(mut wf) = store.get(&t.plan.workflow.id) {
-                    wf.remembered_confirmation = Some(crate::definition::RememberedConfirmation {
-                        fingerprint: t.plan.fingerprint.clone(),
-                        remembered_at: now_rfc3339(),
-                    });
-                    if let Err(e) = store.save(&wf) {
-                        tracing::warn!(error = %e, "could not save the remembered confirmation");
-                    }
-                }
-            }
-        }
-        self.spawn(t.plan, t.lock, sink)
+        Ok(plan)
     }
 
     /// Start a run from an already-resolved plan, taking the run lock (tests / fakes).
@@ -972,11 +1036,58 @@ impl Engine {
     /// Perform a cleanup/recovery action on a finished run (drop/keep staging, drop `_old`,
     /// roll back or complete an interrupted swap). The action must be in the record's live
     /// action set; it runs under the target server's run lock.
+    ///
+    /// Staging and Production targets need the typed database name, as `start` does; use
+    /// [`Engine::perform_confirmed`] to supply it. Without one those actions are refused (keeping
+    /// staging needs no confirmation).
     pub async fn perform(&self, run_id: &RunId, action: ActionKind) -> AppResult<RunRecord> {
+        self.perform_confirmed(run_id, action, None).await
+    }
+
+    /// [`Engine::perform`] with the exact target database name the user typed. Drop staging,
+    /// drop old, roll back and complete swap touch real databases, so a target tagged Staging or
+    /// Production (per the saved connection now, or as recorded at run time, whichever is
+    /// stricter) must be confirmed the way starting a run is.
+    pub async fn perform_confirmed(
+        &self,
+        run_id: &RunId,
+        action: ActionKind,
+        typed_name: Option<&str>,
+    ) -> AppResult<RunRecord> {
         if action == ActionKind::Retry {
             return Err(AppError::new(ErrorKind::Refused, "use retry for retries"));
         }
         let mut rec = self.retry_record(run_id)?;
+        if matches!(
+            action,
+            ActionKind::DropStaging
+                | ActionKind::DropOld
+                | ActionKind::RollbackSwap
+                | ActionKind::CompleteSwap
+        ) {
+            use pgwhy_core::config::EnvTag;
+            let needs = |t: EnvTag| matches!(t, EnvTag::Staging | EnvTag::Production);
+            let current = self
+                .inner
+                .real
+                .as_ref()
+                .and_then(|r| r.manager.entry(&rec.target.connection_id).ok())
+                .map(|e| e.env_tag);
+            let tag = match current {
+                Some(c) if needs(c) => c,
+                _ => rec.target.env_tag,
+            };
+            if needs(tag) {
+                let ctx = crate::destructive::DestructiveContext::new(
+                    rec.target.server_key.clone(),
+                    rec.target.connection_name.clone(),
+                    &rec.target.database,
+                    tag,
+                    format!("{action:?} for workflow \"{}\"", rec.workflow_name),
+                );
+                crate::destructive::require_typed_name(&ctx, typed_name.unwrap_or(""))?;
+            }
+        }
         let _guard = self.inner.locks.try_acquire(
             &rec.target.server_key,
             format!("cleanup of run {}", rec.run_id),
@@ -1331,6 +1442,7 @@ fn new_record(plan: &RunPlan) -> RunRecord {
         pause_before_swap: plan.pause_before_swap,
         dry_run: plan.dry_run,
         pipeline_steps: Vec::new(),
+        transforms_hash: None,
     }
 }
 
@@ -1599,6 +1711,10 @@ impl Runner {
         maint
             .set_comment(&db, Some(&restamped.to_comment()))
             .await?;
+        // The reused database was built by the retried run's transform steps.
+        if let Ok(prev) = self.inner.history.load(&resume.retry_of) {
+            self.rec.transforms_hash = prev.transforms_hash;
+        }
         Ok(())
     }
 
@@ -1882,6 +1998,7 @@ impl Runner {
             if steps.is_empty() {
                 return Ok(());
             }
+            self.rec.transforms_hash = self.plan.transforms_hash.clone();
             let db = self.plan.work_db().to_string();
             let ctx = self.step_ctx(StepId::PostRestore);
             let ops = self.inner.ops.clone();
@@ -1917,6 +2034,10 @@ impl Runner {
                         } else {
                             WorkDbState::Restored
                         };
+                    } else if mutated {
+                        // No restore sits underneath an in-place run: a no-transaction step
+                        // that ran is a change the target keeps.
+                        self.rec.work_db_state = WorkDbState::Mutated;
                     }
                     Err(e)
                 }

@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -320,6 +320,7 @@ describe("workflow editor", () => {
     expect(calls.find((c) => c.cmd === "script_save")?.args).toEqual({
       path: "post/seed.sql",
       content: "INSERT INTO public.users (email) VALUES ('qa@example.test');",
+      createOnly: true,
     });
     expect(within(step).getByLabelText("Library script")).toHaveValue("new-script");
 
@@ -336,7 +337,111 @@ describe("workflow editor", () => {
     expect(calls.find((c) => c.cmd === "script_write")?.args).toEqual({
       id: "new-script",
       content: "DELETE FROM public.users;",
-      expected: null, // a script this tab has no fingerprint for: nothing to compare against
+      expected: fp, // the fingerprint the modal read, so a script changed meanwhile is refused
     });
+  });
+});
+
+describe("workflow editor unsaved changes", () => {
+  it("asks before Cancel discards edits, and a clean form closes without asking", async () => {
+    const user = userEvent.setup();
+    backend();
+    render(<App />);
+    openWorkflowEditor();
+    await user.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText(/unsaved changes/i)).not.toBeInTheDocument();
+    expect(useWorkspace.getState().tabs.some((t) => t.kind === "workflow-editor")).toBe(false);
+
+    openWorkflowEditor();
+    const name = await screen.findByLabelText("Name");
+    await user.type(name, " x");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByText(/unsaved changes/i)).toBeInTheDocument();
+    await user.click(within(screen.getByText(/unsaved changes/i).parentElement!).getByRole("button", { name: "Cancel" }));
+    expect(useWorkspace.getState().tabs.some((t) => t.kind === "workflow-editor")).toBe(true);
+    await user.click(within(document.querySelector(".actions") as HTMLElement).getByRole("button", { name: "Cancel" }));
+    await user.click(within(screen.getByText(/unsaved changes/i).parentElement!).getByRole("button", { name: "Discard" }));
+    expect(useWorkspace.getState().tabs.some((t) => t.kind === "workflow-editor")).toBe(false);
+  });
+
+  it("verify steps have no Convert to SQL", async () => {
+    const user = userEvent.setup();
+    backend();
+    render(<App />);
+    openWorkflowEditor();
+    await user.click(await screen.findByRole("button", { name: /Restore backup, delete users & seed test users/i }));
+    const verify = screen.getByRole("article", { name: /Step 3: Verify test users exist/i });
+    expect(within(verify).queryByRole("button", { name: /Convert to SQL/i })).not.toBeInTheDocument();
+    const del = screen.getByRole("article", { name: /Step 1: Delete non-system users/i });
+    expect(within(del).getByRole("button", { name: /Convert to SQL/i })).toBeInTheDocument();
+  });
+
+  it("Confirm delete is not clickable straight after the first click", async () => {
+    const user = userEvent.setup();
+    const calls = backend();
+    const wf = { ...SAMPLE_TEMPLATES[0].workflow, id: "w-del" };
+    useWorkflows.setState({ loaded: true, workflows: [wf] });
+    render(<App />);
+    openWorkflowEditor("w-del", wf.name);
+    await user.click(await screen.findByRole("button", { name: "Delete" }));
+    const confirm = screen.getByRole("button", { name: "Confirm delete" });
+    expect(confirm).toBeDisabled();
+    await user.click(confirm);
+    expect(calls.some((c) => c.cmd === "workflow_delete")).toBe(false);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Confirm delete" })).toBeEnabled());
+  });
+
+  it("a comma typed in an IN list is kept so several values can be entered", async () => {
+    const user = userEvent.setup();
+    const calls = backend();
+    render(<App />);
+    openWorkflowEditor();
+    await user.click(await screen.findByRole("button", { name: /Restore backup, delete users & seed test users/i }));
+    const del = screen.getByRole("article", { name: /Step 1: Delete non-system users/i });
+    await user.selectOptions(within(del).getByLabelText("Condition 1 operator"), "in");
+    const list = within(del).getByLabelText(/Condition 1 value|Comma-separated values/);
+    await user.clear(list);
+    await user.type(list, "admin,qa");
+    expect(list).toHaveValue("admin,qa");
+    await user.selectOptions(screen.getByLabelText("Target connection"), "local");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const saved = calls.find((c) => c.cmd === "workflow_save")!.args.workflow as RefreshWorkflow;
+    const cond = (saved.steps![0] as unknown as { conditions: { value: { items: { value: string }[] } }[] }).conditions[0];
+    expect(cond.value.items.map((i) => i.value)).toEqual(["admin", "qa"]);
+  });
+
+  it("offers to update {{param}} references when a parameter is renamed", async () => {
+    const user = userEvent.setup();
+    backend();
+    render(<App />);
+    openWorkflowEditor();
+    await user.click(await screen.findByRole("button", { name: /Restore backup, delete users & seed test users/i }));
+    const name = screen.getByLabelText("Parameter 1 name");
+    await user.click(name);
+    await user.clear(name);
+    await user.type(name, "qa_password");
+    await user.tab();
+    expect(await screen.findByText(/1 reference in steps still use/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Update to/ }));
+    expect(screen.queryByText(/still use/)).not.toBeInTheDocument();
+    expect(screen.getAllByDisplayValue("qa_password").length).toBeGreaterThan(0);
+  });
+
+  it("an unfiltered delete needs the explicit every-row opt-in, cleared when a condition is added", async () => {
+    const user = userEvent.setup();
+    const calls = backend();
+    render(<App />);
+    openWorkflowEditor();
+    await user.click(await screen.findByRole("button", { name: /Restore backup, delete users & seed test users/i }));
+    const del = () => screen.getByRole("article", { name: /Step 1: Delete non-system users/i });
+    await user.click(within(del()).getByRole("button", { name: /Remove condition 1/ }));
+    const box = within(del()).getByRole("checkbox", { name: /Apply to every row in users/ });
+    expect(box).not.toBeChecked();
+    await user.click(box);
+    expect(within(del()).getByRole("checkbox", { name: /Apply to every row in users/ })).toBeChecked();
+    await user.selectOptions(screen.getByLabelText("Target connection"), "local");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const saved = calls.filter((c) => c.cmd === "workflow_save").pop()!.args.workflow as RefreshWorkflow;
+    expect((saved.steps![0] as unknown as { all_rows?: boolean }).all_rows).toBe(true);
   });
 });

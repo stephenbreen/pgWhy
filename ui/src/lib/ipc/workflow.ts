@@ -71,7 +71,7 @@ export interface Predicate {
 }
 
 export type DeleteMode =
-  | { mode: "delete_where"; conditions: Predicate[]; combinator: LogicalOp }
+  | { mode: "delete_where"; conditions: Predicate[]; combinator: LogicalOp; /** explicit opt-in to an unfiltered delete; omitted when false */ all_rows?: boolean }
   | { mode: "truncate"; restart_identity: boolean; cascade: boolean };
 
 export type ConflictPolicy =
@@ -124,6 +124,8 @@ export type UpdateMaskStep = WorkflowStepBase & {
   table: string;
   conditions: Predicate[];
   combinator: LogicalOp;
+  /** explicit opt-in to updating every row when there are no conditions; omitted when false */
+  all_rows?: boolean;
   assignments: MaskAssignment[];
 };
 export type SqlStep = WorkflowStepBase & { kind: "sql" } & SqlStepBody;

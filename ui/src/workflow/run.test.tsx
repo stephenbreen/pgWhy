@@ -119,7 +119,7 @@ describe("refresh run view", () => {
     expect(screen.getByRole("button", { name: "Replace shop" })).toBeDisabled();
     await user.type(input, "secret");
     await user.click(screen.getByRole("button", { name: "Use" }));
-    expect(calls.find((c) => c.cmd === "workflow_provide_secret")?.args).toEqual({ connectionId: "c-prod", kind: "ssh_key_passphrase", value: "secret", persist: true });
+    expect(calls.find((c) => c.cmd === "workflow_provide_secret")?.args).toEqual({ connectionId: "c-prod", kind: "ssh_key_passphrase", value: "secret", persist: false });
     expect(await screen.findByRole("button", { name: "Replace shop" })).toBeEnabled();
   });
 
@@ -157,7 +157,7 @@ describe("refresh run view", () => {
     expect(within(actions).getAllByRole("button").map((x) => x.textContent)).toEqual(["Complete the swap", "Roll back to the old database"]);
     expect(screen.getByRole("status")).toHaveTextContent("exists only as shop_old");
     await user.click(within(actions).getByRole("button", { name: "Roll back to the old database" }));
-    expect(b.calls.find((c) => c.cmd === "run_action")?.args).toEqual({ runId: "run1", action: "rollback_swap" });
+    expect(b.calls.find((c) => c.cmd === "run_action")?.args).toEqual({ runId: "run1", action: "rollback_swap", typedName: null });
   });
 
   it("a slow getRun answer from a step event cannot put a finished run back to Running", async () => {
@@ -299,6 +299,39 @@ describe("refresh run view", () => {
     expect((editorTab?.data as { database?: string })?.database).toBe("shop_staging_1");
   });
 
+  it("a recovery action the engine wants confirmed asks for the database name, then sends it", async () => {
+    const user = userEvent.setup();
+    const b = backend({ ticket: "t1", checks: [], confirmation: conf({ pause_before_swap: true }) as PreflightReport["confirmation"], missing_secrets: [] });
+    render(<App />);
+    act(() => openRunTab({ workflowId: "w1", workflowName: "Restore & seed" }));
+    await user.click(await screen.findByRole("button", { name: "Replace shop" }));
+    await screen.findByRole("list", { name: "Steps" });
+    const paused = record({
+      status: "paused_for_inspection",
+      staging_db: "shop_staging_1",
+      actions: [{ kind: "complete_swap", label: "Complete swap into shop", enabled: true }],
+    });
+    b.set(paused);
+    await event({ event: "run_finished", run_id: "run1", status: "paused_for_inspection", record: paused });
+
+    const sent: unknown[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd !== "run_action") return cmd === "run_get" ? paused : null;
+      const a = args as { typedName: string | null };
+      sent.push(a.typedName);
+      if (a.typedName !== "shop") throw { kind: "refused", class: "fatal", message: "type the database name (shop) to confirm the swap" };
+      return { ...paused, status: "succeeded", headline: "Replaced shop", actions: [] };
+    });
+    await user.click(within(screen.getByRole("group", { name: "Actions" })).getByRole("button", { name: "Complete swap into shop" }));
+    const box = await screen.findByRole("textbox", { name: "Confirm target database name" });
+    const confirm = within(box.closest("form")!).getByRole("button", { name: "Complete swap into shop" });
+    expect(confirm).toBeDisabled();
+    await user.type(box, "shop");
+    await user.click(confirm);
+    expect(sent).toEqual([null, "shop"]);
+    expect(screen.queryByRole("textbox", { name: "Confirm target database name" })).not.toBeInTheDocument();
+  });
+
   it("in-place workflow supports Dry run (roll back) toggle and renders dry-run banner", async () => {
     const user = userEvent.setup();
     const b = backend({
@@ -330,5 +363,74 @@ describe("refresh run view", () => {
     b.set(dryDone);
     await event({ event: "run_finished", run_id: "run1", status: "succeeded", record: dryDone });
     expect(screen.getByRole("status")).toHaveTextContent(/Dry run succeeded on shop — all changes were rolled back/i);
+  });
+
+  it("a failed preflight and a refused start both leave a Re-check button and no usable start", async () => {
+    const user = userEvent.setup();
+    let fail = true;
+    const calls: string[] = [];
+    mockIPC((cmd) => {
+      calls.push(cmd);
+      if (cmd === "workflow_preflight") {
+        if (fail) throw { kind: "failed", class: "retry", message: "preflight exploded" };
+        return { ticket: "t2", checks: [], confirmation: conf(), missing_secrets: [] };
+      }
+      if (cmd === "workflow_start") throw { kind: "refused", class: "fix_then_retry", message: "confirmation expired" };
+      return null;
+    }, { shouldMockEvents: true });
+    render(<App />);
+    act(() => openRunTab({ workflowId: "w1", workflowName: "Refresh shop" }));
+    expect(await screen.findByText(/preflight exploded/)).toBeInTheDocument();
+    fail = false;
+    await user.click(screen.getByRole("button", { name: "Re-check" }));
+    await user.click(await screen.findByRole("button", { name: "Replace shop" }));
+    expect(await screen.findByText(/confirmation expired/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Replace shop" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Re-check" })).toBeEnabled();
+  });
+
+  it("an archive path edited after the check cannot be started until re-checked", async () => {
+    const user = userEvent.setup();
+    const { calls } = backend({
+      ticket: "t1",
+      checks: [],
+      confirmation: conf({ source_mode: { mode: "from_backup_file", archive: { kind: "prompt_at_run", param: null } } }) as PreflightReport["confirmation"],
+      missing_secrets: [],
+    });
+    render(<App />);
+    act(() => openRunTab({ workflowId: "w1", workflowName: "Refresh shop" }));
+    const path = await screen.findByLabelText("Backup archive path");
+    await user.type(path, "/a.dump");
+    expect(screen.getByRole("button", { name: "Replace shop" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Check archive" }));
+    expect(calls.filter((c) => c.cmd === "workflow_preflight").pop()?.args).toMatchObject({ options: { archive_path: "/a.dump" } });
+    expect(await screen.findByRole("button", { name: "Replace shop" })).toBeEnabled();
+    await user.type(screen.getByLabelText("Backup archive path"), "x");
+    expect(screen.getByRole("button", { name: "Replace shop" })).toBeDisabled();
+  });
+
+  it("lists the enabled pipeline steps in the confirmation and goes stale when the workflow changes", async () => {
+    const { defaultOptions } = await import("../lib/ipc/workflow");
+    const { useWorkflows } = await import("./store");
+    const wf = {
+      schema_version: 2, id: "w1", name: "Refresh shop", source: { connection: "a", database: "b" }, target: { connection: "c", database: "d" },
+      parameters: [], options: defaultOptions(), has_succeeded: false,
+      steps: [
+        { id: "s1", name: "Wipe users", enabled: true, no_transaction: false, kind: "delete_rows", schema: "public", table: "users", mode: "truncate", restart_identity: false, cascade: false },
+        { id: "s2", name: "Off step", enabled: false, no_transaction: false, kind: "sql", source: "inline", sql: "select 1" },
+      ],
+    } as unknown as import("../lib/ipc/workflow").RefreshWorkflow;
+    useWorkflows.setState({ loaded: true, workflows: [wf] });
+    backend({ ticket: "t1", checks: [], confirmation: conf() as PreflightReport["confirmation"], missing_secrets: [] });
+    render(<App />);
+    act(() => openRunTab({ workflowId: "w1", workflowName: "Refresh shop" }));
+    const box = await screen.findByRole("region", { name: "Confirmation" });
+    expect(within(box).getByText("Wipe users")).toBeInTheDocument();
+    expect(within(box).getByText(/Changes data/)).toBeInTheDocument();
+    expect(within(box).queryByText("Off step")).not.toBeInTheDocument();
+    expect(within(box).getByRole("button", { name: "Replace shop" })).toBeEnabled();
+    act(() => useWorkflows.getState().upsert({ ...wf, name: "renamed" }));
+    expect(await screen.findByText(/edited after the checks ran/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Replace shop" })).toBeDisabled();
   });
 });

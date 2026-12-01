@@ -60,6 +60,7 @@ function backend() {
         return { content: "- vacuum", fingerprint: fp };
       case "script_save": {
         const p = String(a.path);
+        if (a.createOnly && scripts.some((x) => x.path === p)) throw { kind: "refused", class: "fix_then_retry", message: "exists", data: { code: "exists" } };
         const parts = p.split("/");
         const folder = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
         const base = parts[parts.length - 1];
@@ -172,9 +173,27 @@ describe("scripts view", () => {
     await user.clear(path);
     await user.type(path, "notes/todo{Enter}");
     // the note keeps its extension instead of becoming notes/todo.sql
-    expect(calls.find((c) => c.cmd === "script_save")?.args).toEqual({ path: "notes/todo.md", content: "- vacuum" });
+    expect(calls.find((c) => c.cmd === "script_save")?.args).toEqual({ path: "notes/todo.md", content: "- vacuum", createOnly: true });
     expect(await screen.findByRole("tab", { name: /notes\/todo\.md/ })).toBeInTheDocument();
     expect(within(toolbar).queryByRole("button", { name: "Add to library" })).not.toBeInTheDocument();
+  });
+
+  it("Save as asks before replacing an existing library script", async () => {
+    const user = userEvent.setup();
+    const calls = backend();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Open…" }));
+    const toolbar = await screen.findByRole("toolbar", { name: "Text editor" });
+    await user.click(within(toolbar).getByRole("button", { name: "Add to library" }));
+    const path = screen.getByLabelText("Script path");
+    await user.clear(path);
+    await user.type(path, "runbooks/restore.md{Enter}");
+    expect(await screen.findByText(/Replace runbooks\/restore\.md\?/)).toBeInTheDocument();
+    expect(calls.filter((c) => c.cmd === "script_save")).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "Replace" }));
+    const saves = calls.filter((c) => c.cmd === "script_save");
+    expect(saves).toHaveLength(2);
+    expect(saves[1].args).toEqual({ path: "runbooks/restore.md", content: "- vacuum" });
   });
 
   it("library notes open in a text tab", async () => {
@@ -206,6 +225,7 @@ describe("scripts view", () => {
     expect(calls.find((c) => c.cmd === "script_save")?.args).toEqual({
       path: "post/seed_users.sql",
       content: "DELETE FROM public.users;",
+      createOnly: true,
     });
     const lib = screen.getByRole("region", { name: "Library" });
     expect(await within(lib).findByText("seed_users", { selector: ".script-name" })).toBeInTheDocument();

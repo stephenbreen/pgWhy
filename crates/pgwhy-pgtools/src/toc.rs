@@ -244,7 +244,8 @@ pub enum ArchiveKind {
     Custom,
     /// `pg_dump --format=directory` (a folder containing `toc.dat` starting with `PGDMP`).
     Directory,
-    /// Plain SQL file (`.sql` or text file without `PGDMP` magic, restored via `psql`).
+    /// Plain SQL file (a `.sql` file, or one opening with pg_dump's `-- PostgreSQL database dump`
+    /// banner; restored via `psql` after a safety scan).
     PlainSql,
 }
 
@@ -269,17 +270,21 @@ pub fn detect_archive_kind(path: &Path) -> Option<ArchiveKind> {
     if ext_is_sql {
         return Some(ArchiveKind::PlainSql);
     }
-    // Check if the opening bytes are valid UTF-8 text (no NUL bytes).
+    // Without a `.sql` extension, only a file that says it is pg_dump output: its first lines are
+    // the `-- PostgreSQL database dump` banner (pgAdmin's plain format writes it too). Any other
+    // text file is not offered for restore.
     let mut head = Vec::new();
     std::fs::File::open(path)
         .ok()?
-        .take(512)
+        .take(1024)
         .read_to_end(&mut head)
         .ok()?;
-    if !head.is_empty() && !head.contains(&0) && std::str::from_utf8(&head).is_ok() {
-        return Some(ArchiveKind::PlainSql);
-    }
-    None
+    let looks_like_dump = !head.contains(&0)
+        && String::from_utf8_lossy(&head)
+            .lines()
+            .take(5)
+            .any(|l| l.trim_end().starts_with("-- PostgreSQL database dump"));
+    looks_like_dump.then_some(ArchiveKind::PlainSql)
 }
 
 fn has_pgdmp_magic(path: &Path) -> bool {

@@ -393,6 +393,23 @@ pub fn validate_workflow(
             }
         }
         WorkflowSource::FromBackupFile { archive } => match archive {
+            BackupSource::PromptAtRun { param: Some(name) } => {
+                match wf.parameters.iter().find(|p| &p.name == name) {
+                    Some(p) if p.kind == crate::pipeline::ParamType::FilePath => {}
+                    Some(_) => {
+                        return Err(AppError::new(
+                            ErrorKind::Config,
+                            format!("backup parameter \"{name}\" must be a file path parameter"),
+                        ));
+                    }
+                    None => {
+                        return Err(AppError::new(
+                            ErrorKind::Config,
+                            format!("backup parameter \"{name}\" is not a declared parameter"),
+                        ));
+                    }
+                }
+            }
             BackupSource::FixedPath { path } if path.as_os_str().is_empty() => {
                 return Err(AppError::new(
                     ErrorKind::Config,
@@ -471,9 +488,39 @@ pub fn validate_workflow(
                 format!("step \"{}\" needs a name", step.id),
             ));
         }
+        // The save-time Preview compile skips disabled steps, so check their parameter
+        // references here; otherwise enabling the step later would fail only at run time.
+        if !step.enabled {
+            if let Err(e) = crate::compiler::compile_step(
+                step,
+                &wf.parameters,
+                &crate::compiler::CompileMode::Template,
+                None,
+            ) {
+                if e.message.starts_with("unknown workflow parameter") {
+                    return Err(AppError::new(
+                        ErrorKind::Config,
+                        format!("disabled step \"{}\": {}", step.name, e.message),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Precedence is explicit: a v2 workflow with steps never also carries a v1 script, because
+    // the script would be silently ignored.
+    if !wf.steps.is_empty() && wf.post_restore_script.is_some() {
+        return Err(AppError::new(
+            ErrorKind::Config,
+            "the workflow has both steps and a legacy post-restore script; the script would be ignored",
+        )
+        .with_hint("remove the legacy post-restore script, or add it as a Run SQL step"));
     }
     Ok(())
 }
+
+/// Readable workflows plus the `(path, reason)` of each skipped file.
+pub type WorkflowListing = (Vec<RefreshWorkflow>, Vec<(PathBuf, String)>);
 
 /// Workflow files under one directory.
 #[derive(Debug, Clone)]
@@ -494,21 +541,36 @@ impl WorkflowStore {
         self.dir.join(format!("{id}.toml"))
     }
 
-    pub fn list(&self) -> AppResult<Vec<RefreshWorkflow>> {
+    /// Like [`Self::list`] but also returns the skipped files as `(path, reason)`.
+    pub fn list_with_skipped(&self) -> AppResult<WorkflowListing> {
         let rd = match std::fs::read_dir(&self.dir) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), Vec::new()))
+            }
             Err(e) => return Err(io(&self.dir, e)),
         };
         let mut out = Vec::new();
+        let mut skipped = Vec::new();
         for ent in rd.flatten() {
             let p = ent.path();
             if p.extension().is_some_and(|x| x == "toml") {
-                out.push(read(&p)?);
+                match read(&p) {
+                    Ok(wf) => out.push(wf),
+                    Err(e) => {
+                        tracing::warn!(path = %p.display(), error = %e.message, "skipping unreadable workflow file");
+                        skipped.push((p, e.message));
+                    }
+                }
             }
         }
         out.sort_by_key(|a| a.name.to_lowercase());
-        Ok(out)
+        Ok((out, skipped))
+    }
+
+    /// List readable workflows; unreadable files are skipped (and logged), never fatal.
+    pub fn list(&self) -> AppResult<Vec<RefreshWorkflow>> {
+        Ok(self.list_with_skipped()?.0)
     }
 
     pub fn get(&self, id: &WorkflowId) -> AppResult<RefreshWorkflow> {
@@ -738,5 +800,58 @@ strategy = "staging_swap"
         assert!(!imported.has_succeeded);
         assert!(imported.remembered_confirmation.is_none());
         assert!(imported.parameters[0].default.is_none());
+    }
+
+    #[test]
+    fn list_skips_unreadable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = WorkflowStore::new(dir.path());
+        let w = wf(&conn("remote", EnvTag::Dev), &conn("local", EnvTag::Local));
+        store.save(&w).unwrap();
+        std::fs::write(dir.path().join("broken.toml"), "not = [valid").unwrap();
+        assert_eq!(store.list().unwrap(), vec![w.clone()]);
+        let (ok, skipped) = store.list_with_skipped().unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(skipped.len(), 1);
+    }
+
+    #[test]
+    fn validation_covers_backup_param_disabled_steps_and_legacy_script() {
+        use crate::pipeline::*;
+        let src = conn("remote", EnvTag::Dev);
+        let tgt = conn("local", EnvTag::Local);
+        let mut w = wf(&src, &tgt);
+        w.source_mode = Some(WorkflowSource::FromBackupFile {
+            archive: BackupSource::PromptAtRun {
+                param: Some("nope".into()),
+            },
+        });
+        assert!(validate_workflow(&w, Some(&src), &tgt).is_err());
+        w.source_mode = None;
+
+        w.steps = vec![WorkflowStep {
+            id: "s".into(),
+            name: "Off".into(),
+            enabled: false,
+            no_transaction: false,
+            kind: StepKind::Sql {
+                body: SqlStepBody::Inline {
+                    sql: "SELECT {{missing}};".into(),
+                },
+            },
+        }];
+        let err = validate_workflow(&w, Some(&src), &tgt).unwrap_err();
+        assert!(err.message.contains("missing"), "{}", err.message);
+
+        w.steps[0].enabled = true;
+        w.steps[0].kind = StepKind::Sql {
+            body: SqlStepBody::Inline {
+                sql: "SELECT 1;".into(),
+            },
+        };
+        w.post_restore_script = Some("old".into());
+        assert!(validate_workflow(&w, Some(&src), &tgt).is_err());
+        w.post_restore_script = None;
+        validate_workflow(&w, Some(&src), &tgt).unwrap();
     }
 }

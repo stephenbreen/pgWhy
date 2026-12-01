@@ -339,9 +339,21 @@ pub async fn editor_explain(
     analyze: bool,
     buffers: bool,
     rollback: bool,
+    in_transaction_ok: Option<bool>,
 ) -> AppResult<ExplainOutput> {
     let tab = state.editors.get(&tab_id)?;
     tab.session.check_can_start()?;
+    // ANALYZE executes the statement. With a transaction already open it cannot be wrapped in
+    // its own BEGIN/ROLLBACK, so whatever it changes stays in the user's transaction: that has
+    // to be an explicit choice.
+    if analyze && tab.session.state() != SessionState::Idle && !in_transaction_ok.unwrap_or(false) {
+        return Err(AppError::new(
+            ErrorKind::Refused,
+            "Analyze runs the statement, and this tab has a transaction open: its changes would stay in that transaction",
+        )
+        .with_hint("commit or roll back first, or confirm to run it inside the open transaction")
+        .with_data(serde_json::json!({ "code": "analyze_in_transaction" })));
+    }
 
     let end = to.min(sql.len());
     let start = from.min(end);

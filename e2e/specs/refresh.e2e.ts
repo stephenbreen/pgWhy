@@ -42,12 +42,11 @@ describe("Refresh local from remote", () => {
     await expect($("aria/E2E remote")).toBeDisplayed();
   });
 
-  it("saves a workflow; Production can't be the target", async () => {
+  it("saves a workflow", async () => {
     await $("aria/Workflows").click();
     await $("aria/New workflow").click();
     await fill("Workflow", "Name", "Refresh e2e");
     await choose("Source connection", "E2E remote (production)");
-    await expect($("option*=E2E remote (production) — only Local or Dev")).toBeDisabled();
     await choose("Target connection", "E2E local (local)");
     await $('form[aria-label="Workflow"]').$("button=Save").click();
     await expect($("span=Refresh e2e")).toBeDisplayed();

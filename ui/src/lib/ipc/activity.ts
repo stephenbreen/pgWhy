@@ -17,6 +17,8 @@ export interface SessionInfo {
   state_duration_secs?: number | null;
   query: string;
   blocking_pids: number[];
+  /** identifies this incarnation of the pid: cancel/terminate refuse a session that has since ended */
+  backend_start: string;
   is_self: boolean;
 }
 
@@ -45,8 +47,8 @@ export interface ActivitySnapshot {
 export const activitySnapshot = (connectionId: string, database?: string | null) =>
   invoke<ActivitySnapshot>("activity_snapshot", { connectionId, database: database ?? null });
 
-export const cancelBackend = (connectionId: string, pid: number) =>
-  invoke<boolean>("activity_cancel_backend", { connectionId, pid });
+export const cancelBackend = (connectionId: string, pid: number, backendStart: string) =>
+  invoke<boolean>("activity_cancel_backend", { connectionId, pid, backendStart });
 
-export const terminateBackend = (connectionId: string, pid: number) =>
-  invoke<boolean>("activity_terminate_backend", { connectionId, pid });
+export const terminateBackend = (connectionId: string, pid: number, backendStart: string) =>
+  invoke<boolean>("activity_terminate_backend", { connectionId, pid, backendStart });

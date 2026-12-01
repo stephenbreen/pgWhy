@@ -312,6 +312,10 @@ pub enum DeleteMode {
     DeleteWhere {
         #[serde(default)]
         conditions: Vec<Predicate>,
+        /// Explicit opt-in to affect every row when `conditions` is empty. Without it an empty
+        /// filter is a blocking compile problem (guards typo'd/hand-edited files).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all_rows: bool,
         #[serde(default)]
         combinator: LogicalOp,
     },
@@ -448,6 +452,9 @@ pub enum StepKind {
         table: String,
         #[serde(default)]
         conditions: Vec<Predicate>,
+        /// Explicit opt-in to update every row when `conditions` is empty.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        all_rows: bool,
         #[serde(default)]
         combinator: LogicalOp,
         assignments: Vec<MaskAssignment>,
@@ -529,6 +536,7 @@ pub fn starter_templates() -> Vec<WorkflowTemplate> {
                     table: "users".into(),
                     mode: DeleteMode::DeleteWhere {
                         conditions: Vec::new(),
+                        all_rows: true,
                         combinator: LogicalOp::And,
                     },
                 },
@@ -609,9 +617,9 @@ pub fn starter_templates() -> Vec<WorkflowTemplate> {
         parameters: vec![WorkflowParam {
             name: "mask_salt".into(),
             label: Some("Anonymization salt".into()),
-            description: Some("Optional salt for hashing sensitive fields".into()),
+            description: Some("Salt for hashing sensitive fields".into()),
             kind: ParamType::Secret,
-            required: false,
+            required: true,
             default: None,
         }],
         steps: vec![
@@ -624,6 +632,7 @@ pub fn starter_templates() -> Vec<WorkflowTemplate> {
                     schema: "public".into(),
                     table: "users".into(),
                     conditions: Vec::new(),
+                    all_rows: true,
                     combinator: LogicalOp::And,
                     assignments: vec![
                         MaskAssignment {

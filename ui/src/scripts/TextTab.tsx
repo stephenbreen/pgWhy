@@ -94,6 +94,10 @@ export function TextTab({ tab }: { tab: Tab }) {
   };
   const [unsaved, setUnsaved] = useState<{ resolve: (answer: "save" | "discard" | "cancel") => void } | null>(null);
   const [saveAs, setSaveAs] = useState<string | null>(null);
+  // a Save as that would replace a script already in the library asks first
+  const [replaceAsk, setReplaceAsk] = useState<string | null>(null);
+  // the library script this tab points at was deleted or renamed
+  const [gone, setGone] = useState(false);
   const [error, setError] = useState<AppError | null>(null);
   const [disk, setDisk] = useState<"changed" | "deleted" | null>(null);
   const ext = data.filePath?.match(/\.(txt|md)$/i)?.[0] ?? ".md";
@@ -107,17 +111,19 @@ export function TextTab({ tab }: { tab: Tab }) {
   };
   const setData = (patch: Partial<TextTabData>) => updateTab(tab.id, { data: { ...data, ...patch } });
 
-  const save = async (asPath?: string): Promise<boolean> => {
+  const save = async (asPath?: string, replace = false): Promise<boolean> => {
     setError(null);
     // read from the editor at save time rather than copying the document on every keystroke
     const text = viewRef.current?.state.doc.toString() ?? textRef.current;
     try {
       if (asPath) {
-        const opened = await ipc.scriptSave(withExt(asPath, ext), text);
+        const opened = await ipc.scriptSave(withExt(asPath, ext), text, !replace);
         useScriptLibrary.getState().bump();
         updateTab(tab.id, { title: opened.info.name, data: { ...data, scriptId: opened.info.id, filePath: opened.path, fingerprint: opened.file.fingerprint } });
         void ipc.recordRecent({ path: opened.path, library_id: opened.info.id, action: "save" });
         setSaveAs(null);
+        setReplaceAsk(null);
+        setGone(false);
       } else if (data.scriptId) {
         const info = await ipc.scriptWrite(data.scriptId, text, data.fingerprint);
         useScriptLibrary.getState().bump();
@@ -140,6 +146,10 @@ export function TextTab({ tab }: { tab: Tab }) {
         // someone else wrote the file since this tab read it: ask, rather than replace their work
         diskCurrent.current = current;
         setDisk("changed");
+      } else if (asPath && ipc.scriptExists(e)) {
+        setReplaceAsk(asPath);
+      } else if (!asPath && data.scriptId && /unknown script/i.test(toAppError(e).message)) {
+        setGone(true);
       } else setError(toAppError(e));
       return false;
     }
@@ -221,6 +231,19 @@ export function TextTab({ tab }: { tab: Tab }) {
           <button type="button" onClick={() => unsaved.resolve("save")}>Save</button>
           <button type="button" onClick={() => unsaved.resolve("discard")}>Discard</button>
           <button type="button" onClick={() => unsaved.resolve("cancel")}>Cancel</button>
+        </div>
+      )}
+      {replaceAsk !== null && (
+        <div className="editor-banner" role="alert">
+          <span>Replace {replaceAsk}? A script is already saved there; workflows linked to it will run the new text.</span>
+          <button type="button" className="danger" onClick={() => void save(replaceAsk, true)}>Replace</button>
+          <button type="button" onClick={() => setReplaceAsk(null)}>Cancel</button>
+        </div>
+      )}
+      {gone && saveAs === null && (
+        <div className="editor-banner" role="alert">
+          <span>This script was deleted or renamed in the library, so it cannot be saved here.</span>
+          <button type="button" onClick={() => setSaveAs(tab.title)}>Save as…</button>
         </div>
       )}
       {saveAs !== null && (

@@ -272,6 +272,14 @@ impl Library {
         self.save_checked(path, content, None)
     }
 
+    /// Whether saving to `path` would replace something: a script the library lists there, or a
+    /// file on disk it has not indexed yet.
+    pub fn exists(&self, path: impl AsRef<Path>) -> AppResult<bool> {
+        let key = rel_key(&with_sql_ext(path.as_ref()))?;
+        let abs = self.abs(&key)?;
+        Ok(self.entries.iter().any(|e| e.path == key && !e.missing) || abs.exists())
+    }
+
     /// [`Library::save`] that refuses to overwrite a file whose bytes no longer match
     /// `expected` (the fingerprint the editor loaded or last saved): the error is
     /// [`super::changed_on_disk`]'s, nothing is written. `None` writes unconditionally.

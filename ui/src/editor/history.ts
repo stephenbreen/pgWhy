@@ -34,11 +34,32 @@ function load(): QueryHistoryEntry[] {
   }
 }
 
-function save(entries: QueryHistoryEntry[]) {
-  try {
-    localStorage.setItem(KEY, JSON.stringify(entries.slice(0, MAX_ENTRIES)));
-  } catch {
-    // storage unavailable or full
+/** Longest statement kept per entry; a bigger one (a pasted dump, say) is cut with a marker. */
+export const MAX_SQL_CHARS = 20_000;
+
+const PASSWORD_VALUE = /\bpassword\s*(?:=\s*)?(?:E?'(?:[^']|'')*'|\$([A-Za-z_]*)\$[\s\S]*?\$\1\$)/gi;
+
+/** What is stored for a statement: passwords in role / user / user-mapping DDL are masked and very
+ * long text is truncated. */
+export function sanitizeSql(sql: string): string {
+  let out = sql;
+  if (/\b(role|user|group|mapping)\b/i.test(out)) out = out.replace(PASSWORD_VALUE, "password '***'");
+  if (out.length > MAX_SQL_CHARS) out = `${out.slice(0, MAX_SQL_CHARS)}\n-- … truncated (${out.length - MAX_SQL_CHARS} more characters)`;
+  return out;
+}
+
+/** Persist newest-first entries; when storage is full drop the oldest ones and retry.
+ * Returns what was actually kept so the in-memory list matches the stored one. */
+function save(all: QueryHistoryEntry[]): QueryHistoryEntry[] {
+  let entries = all.slice(0, MAX_ENTRIES);
+  for (;;) {
+    try {
+      localStorage.setItem(KEY, JSON.stringify(entries));
+      return entries;
+    } catch {
+      if (entries.length <= 1) return entries; // storage unavailable: keep working in memory
+      entries = entries.slice(0, Math.floor(entries.length / 2));
+    }
   }
 }
 
@@ -53,7 +74,7 @@ export const useQueryHistory = create<QueryHistoryState>((set) => ({
   entries: load(),
   record: (entry) =>
     set((s) => {
-      const sql = entry.sql.trim();
+      const sql = sanitizeSql(entry.sql.trim());
       if (!sql) return s;
       const item: QueryHistoryEntry = {
         ...entry,
@@ -61,15 +82,11 @@ export const useQueryHistory = create<QueryHistoryState>((set) => ({
         id: crypto.randomUUID(),
         timestamp: Date.now(),
       };
-      const entries = [item, ...s.entries].slice(0, MAX_ENTRIES);
-      save(entries);
-      return { entries };
+      return { entries: save([item, ...s.entries]) };
     }),
   remove: (id) =>
     set((s) => {
-      const entries = s.entries.filter((e) => e.id !== id);
-      save(entries);
-      return { entries };
+      return { entries: save(s.entries.filter((e) => e.id !== id)) };
     }),
   clear: () => {
     save([]);
