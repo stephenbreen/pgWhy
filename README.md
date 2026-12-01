@@ -1,8 +1,9 @@
 # pgWhy
 
 A desktop Postgres client for people who miss SSMS. You get a dense object explorer, a SQL
-editor, a results grid you can edit, and create/rename/drop/backup/restore for databases. It
-can also refresh a local database from a remote one in a single step.
+editor with query plans, a results grid you can edit, an activity and locks monitor, and
+create/rename/drop/backup/restore for databases. Workflows refresh a database from a remote
+one or from a backup file, then clean, mask and check the data before it is swapped in.
 
 ![pgWhy: the object tree, a query, scrolling a million rows, and dropping a database](docs/media/pgwhy-promo.gif)
 
@@ -27,7 +28,18 @@ zoom the whole window with ⌘= / ⌘- / ⌘0 (Ctrl on Windows and Linux).
 **Editor.** PostgreSQL highlighting and completion from the catalog. F5 or Ctrl+Enter runs the
 selection, or everything if nothing is selected. Esc cancels. Errors are underlined where the
 server reported them. Tabs autocommit. If you run `BEGIN`, the tab shows that a transaction is
-open, and closing the tab or quitting asks whether to commit or roll back.
+open, and closing the tab or quitting asks whether to commit or roll back. Closing a tab with
+unsaved text asks whether to save it. If a file changed on disk since you opened it, saving
+asks before replacing it.
+
+**Query plans and history.** Explain shows the plan for the selected statement as a tree, with
+the slow nodes highlighted. Analyze runs the statement to get real timings, inside a
+transaction that is rolled back, so an UPDATE or DELETE leaves the data as it was. Sequences,
+notifications and anything a function does outside the database are not undone. If the tab
+already has a transaction open, Analyze asks first, because the statement would then run inside
+it. The History panel lists what you ran, per database if you like, and loads any entry back
+into the editor. History is kept on your machine; passwords in `ALTER ROLE` and similar
+statements are masked.
 
 **Results.** Large results stream into the backend and scroll in a virtualized grid; a million
 rows is fine. Drag a column's edge to resize it, or double-click the edge to fit the column to
@@ -39,7 +51,14 @@ pending until you commit. You can preview the SQL first. The commit runs in one 
 fails if any statement doesn't touch exactly one row.
 
 **Scripts.** A library of plain `.sql` files in a folder you choose, so you can keep it in git.
-Recent scripts remember which connection they last ran against.
+Create, rename, delete and edit scripts from the Scripts view. Recent scripts remember which
+connection they last ran against. Creating a script never replaces an existing one without
+asking, since workflows can link to scripts.
+
+**Activity and locks.** Open the monitor from a connection to see its sessions, what each is
+running and for how long, which sessions are blocked and by whom, and the locks held. You can
+cancel a query or terminate a session; both ask first and check that the session is still the
+one you were looking at.
 
 **Backup and restore.** Back up a database, schema or table with `pg_dump`, in custom or
 directory format, with schema, data or both. Restore into a new database, replace an existing
@@ -51,9 +70,11 @@ restore a pgAdmin backup whatever the file is called.
 
 ## Destructive operations
 
-Drop, rename, replace and the Refresh workflow only work on connections tagged Local or Dev,
-and you have to type the database name to confirm. The backend enforces both, not just the UI.
-Each server has one lock, so two of these operations can't run against it at the same time.
+Drop, rename and restore only work on connections tagged Local or Dev, and you have to type
+the database name to confirm. The backend enforces both, not just the UI. Workflows can target
+Staging and Production too, but every run against one, and every recovery action afterwards,
+needs the database name typed, and "don't ask again" is never offered there. Each server has
+one lock, so two of these operations can't run against it at the same time.
 
 - **Drop and rename** disconnect other sessions first. If an application keeps reconnecting,
   pgWhy tells you which one. It won't roll back prepared transactions for you.
@@ -66,23 +87,50 @@ Each server has one lock, so two of these operations can't run against it at the
 - **Restore on top** is for managed servers where your role can't create databases. It applies
   the archive over what's already there, and the dialog warns you before you start.
 
-## Refreshing a local database from a remote one
+## Workflows
 
-A Refresh workflow pairs a source database (say, staging) with a local target. Running it asks
-for confirmation once, then:
+A workflow gets a copy of some data into a target database, changes it, checks it, and only
+then puts it in place. Running one asks for confirmation once, showing the target, the source
+and the steps that will run.
 
-1. backs up the source with `pg_dump`, through the SSH tunnel if the connection has one
-2. restores into `<target>_staging_<timestamp>`
-3. runs your post-restore script against the staging copy, if you set one
-4. checks the staging copy
-5. swaps it in: renames the target to `<target>_old`, renames staging to the target, then
-   drops `<target>_old`
+**Where the data comes from**
 
-If a step fails, you can retry from that step. The backup is reused when it's still valid.
+- a remote database, backed up with `pg_dump` (through the SSH tunnel if the connection has one)
+- a backup file: a fixed path, a file you pick at run time, or the latest backup in History.
+  Custom and directory archives restore with `pg_restore`, plain `.sql` dumps with `psql`.
+- nothing: the steps run on the target database as it is
+
+**Steps**, run in order against the copy:
+
+- **Delete rows**, by filter or all of them
+- **Mask columns**: a synthetic email, a salted hash, a fixed value or NULL
+- **Insert rows**, with a choice of what to do on a conflict
+- **SQL**, typed inline or linked from the script library
+- **Verify**: a row count, "no rows match", or your own query. A failed check stops the run
+  before anything is swapped.
+
+Steps can use parameters, written `{{name}}`, which you fill in when the run starts. Text,
+number, file path and secret parameters are supported; secrets are never saved with the
+workflow and are masked in previews and history. A step that would delete or update every row
+has to say so explicitly.
+
+**Putting it in place.** By default the copy is restored into `<target>_staging_<timestamp>`,
+the steps and checks run there, and it is swapped in with two renames: the target becomes
+`<target>_old`, staging becomes the target, then `<target>_old` is dropped. If anything fails
+before the swap, your database is untouched. You can have a run pause before the swap to
+inspect the staging copy, and a workflow that works in place can be tried as a dry run that is
+rolled back.
+
+If a step fails, you can retry. The backup is reused when it's still valid, and the copy is
+restored again whenever reusing it would run steps twice.
 
 There's also a drop-first strategy for machines without room for two copies. It drops the
 target before restoring, so if the restore fails you're left with no target database until a
-retry succeeds.
+retry succeeds. It is refused when the target server is older than the one the backup came
+from.
+
+Starter templates cover the common cases (restore a backup and seed test users; refresh from
+a remote and anonymize personal data). Workflows can be exported and imported as TOML.
 
 ## Installing
 
@@ -133,8 +181,15 @@ that only you can read, not on the command line.
   names the process. Stop it and retry.
 - **"`<db>_old` could not be dropped":** the replace worked, but another session was holding
   the old copy. You can drop it from History later.
-- **A `.sql` file is refused for restore:** plain SQL dumps need `psql`, which pgWhy doesn't
-  use. Back up in custom format (the default) instead.
+- **A `.sql` file is refused in the Restore dialog:** the dialog restores archives with
+  `pg_restore`. Use a workflow with a backup file as its source for a plain SQL dump, or back
+  up in custom format (the default) instead.
+- **A workflow refuses a `.sql` dump:** the dump contains psql commands or statements that act
+  on other databases, as `pg_dump --create` or `--clean` writes. Take the dump again without
+  those options, or use custom format.
+- **A saved workflow shows a problem it didn't before:** a delete or update with no filter now
+  has to be marked as applying to every row, and a `{{parameter}}` can't sit inside quotes or
+  a `$$` body. Edit the step and save.
 - **"pg_restore 16 cannot restore a backup made by pg_dump 18":** the backup came from newer
   tools than you have installed. pgAdmin bundles its own, so this is common with its backups.
   Install that version's client tools and choose the file again.
@@ -177,8 +232,8 @@ real settings or keychain.
 | Path | |
 |---|---|
 | `crates/pgwhy-core` | connections, TLS, SSH tunnels, catalog queries, query execution, results, scripts |
-| `crates/pgwhy-pgtools` | finding and running `pg_dump` / `pg_restore` |
-| `crates/pgwhy-workflow` | drop/rename/restore and the Refresh workflow |
+| `crates/pgwhy-pgtools` | finding and running `pg_dump` / `pg_restore` / `psql` |
+| `crates/pgwhy-workflow` | drop/rename/restore, and workflows: the step compiler and the run engine |
 | `crates/pgwhy-errors` | shared error types |
 | `src-tauri/` | Tauri commands, a thin layer over the crates |
 | `ui/` | React frontend |
